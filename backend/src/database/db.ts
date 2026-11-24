@@ -160,12 +160,29 @@ export function setSupabaseClientForTest(client: SupabaseClient | null): void {
 export function getSupabaseClient(): SupabaseClient {
   if (supabaseInstance) return supabaseInstance;
 
-  const supabaseUrl = process.env.SUPABASE_URL || config.supabaseUrl;
-  const supabaseSecretKey = process.env.SUPABASE_SECRET_KEY || config.supabaseSecretKey;
+  const supabaseUrl = (
+    process.env.SUPABASE_URL ||
+    process.env.NEXT_PUBLIC_SUPABASE_URL ||
+    config.supabaseUrl ||
+    ''
+  ).trim();
+  const supabaseSecretKey = (
+    process.env.SUPABASE_SECRET_KEY ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    config.supabaseSecretKey ||
+    ''
+  ).trim();
 
-  if (!supabaseUrl || !supabaseSecretKey) {
+  const missing: string[] = [];
+  if (!supabaseUrl) missing.push('SUPABASE_URL');
+  if (!supabaseSecretKey) missing.push('SUPABASE_SECRET_KEY');
+
+  if (missing.length > 0) {
+    const ambiente = process.env.VERCEL
+      ? `Vercel (${process.env.VERCEL_ENV || 'production'})`
+      : 'servidor atual';
     throw new Error(
-      'Variáveis de ambiente SUPABASE_URL e SUPABASE_SECRET_KEY não configuradas no servidor.'
+      `Variável(is) não configurada(s) no ${ambiente}: ${missing.join(' e ')}.`
     );
   }
 
