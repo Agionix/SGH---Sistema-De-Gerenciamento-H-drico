@@ -1,328 +1,719 @@
-import fs from 'fs';
-import path from 'path';
-// @ts-ignore
-import initSqlJsInline from 'sql.js/dist/sql-wasm-inline.js';
-import initSqlJsDefault, { Database, SqlValue } from 'sql.js';
+import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { config } from '../config/index.js';
 import { generateSalt, hashPassword } from '../utils/security.js';
 
-let dbInstance: Database | null = null;
-let saveDebounceTimer: NodeJS.Timeout | null = null;
-
 /**
- * Salva o estado do banco SQLite no arquivo local em disco
+ * ==============================================================================
+ * SGH — Camada de Banco de Dados Supabase (PostgreSQL)
+ * Esquema exato das 5 tabelas alinhado ao projeto original:
+ *
+ * 1. users (id, username, password_hash, salt, role, created_at, last_login)
+ * 2. configuracoes (chave, valor, descricao, updated_at)
+ * 3. leituras (id, timestamp, vazao_lmin, litros_incrementais, litros_acumulados,
+ *              custo_incremental, custo_acumulado, status, origem)
+ * 4. alertas (id, timestamp, tipo, severidade, descricao, status, valor_detectado, resolvido_em)
+ * 5. eventos_sistema (id, timestamp, tipo, mensagem, detalhe)
+ * ==============================================================================
  */
-export function persistDatabase(): void {
-  if (!dbInstance) return;
-  try {
-    const data = dbInstance.export();
-    const buffer = Buffer.from(data);
-    const dir = path.dirname(config.dbPath);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
-    }
-    fs.writeFileSync(config.dbPath, buffer);
-  } catch (err) {
-    const fallbackPath = path.join('/tmp', 'sgh.sqlite3');
-    if (config.dbPath !== fallbackPath) {
-      try {
-        const data = dbInstance.export();
-        fs.writeFileSync(fallbackPath, Buffer.from(data));
-        config.dbPath = fallbackPath;
-        return;
-      } catch {}
-    }
-    console.warn('[DATABASE] Persistência em disco ignorada (ambiente somente leitura/serverless):', err);
-  }
+
+export const POSTGRES_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS users (
+  id BIGSERIAL PRIMARY KEY,
+  username TEXT UNIQUE NOT NULL,
+  password_hash TEXT NOT NULL,
+  salt TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'admin',
+  created_at TEXT NOT NULL,
+  last_login TEXT
+);
+
+CREATE TABLE IF NOT EXISTS configuracoes (
+  chave TEXT PRIMARY KEY,
+  valor TEXT NOT NULL,
+  descricao TEXT,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS leituras (
+  id BIGSERIAL PRIMARY KEY,
+  timestamp TEXT NOT NULL,
+  vazao_lmin DOUBLE PRECISION NOT NULL,
+  litros_incrementais DOUBLE PRECISION NOT NULL,
+  litros_acumulados DOUBLE PRECISION NOT NULL,
+  custo_incremental DOUBLE PRECISION NOT NULL,
+  custo_acumulado DOUBLE PRECISION NOT NULL,
+  status TEXT NOT NULL,
+  origem TEXT NOT NULL DEFAULT 'real'
+);
+
+CREATE INDEX IF NOT EXISTS idx_leituras_timestamp ON leituras(timestamp);
+
+CREATE TABLE IF NOT EXISTS alertas (
+  id BIGSERIAL PRIMARY KEY,
+  timestamp TEXT NOT NULL,
+  tipo TEXT NOT NULL,
+  severidade TEXT NOT NULL,
+  descricao TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'ativo',
+  valor_detectado DOUBLE PRECISION,
+  resolvido_em TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_alertas_status ON alertas(status);
+
+CREATE TABLE IF NOT EXISTS eventos_sistema (
+  id BIGSERIAL PRIMARY KEY,
+  timestamp TEXT NOT NULL,
+  tipo TEXT NOT NULL,
+  mensagem TEXT NOT NULL,
+  detalhe TEXT
+);
+`;
+
+export interface UserRow {
+  id: number;
+  username: string;
+  password_hash: string;
+  salt: string;
+  role: string;
+  created_at: string;
+  last_login: string | null;
+}
+
+export interface ConfiguracaoRow {
+  chave: string;
+  valor: string;
+  descricao: string | null;
+  updated_at: string;
+}
+
+export interface LeituraRow {
+  id: number;
+  timestamp: string;
+  vazao_lmin: number;
+  litros_incrementais: number;
+  litros_acumulados: number;
+  custo_incremental: number;
+  custo_acumulado: number;
+  status: string;
+  origem: string;
+}
+
+export interface AlertaRow {
+  id: number;
+  timestamp: string;
+  tipo: string;
+  severidade: string;
+  descricao: string;
+  status: string;
+  valor_detectado: number | null;
+  resolvido_em: string | null;
+}
+
+export interface EventoSistemaRow {
+  id: number;
+  timestamp: string;
+  tipo: string;
+  mensagem: string;
+  detalhe: string | null;
+}
+
+export interface BackupSnapshot {
+  nomeArquivo: string;
+  timestamp: string;
+  contagens: {
+    users: number;
+    configuracoes: number;
+    leituras: number;
+    alertas: number;
+    eventos_sistema: number;
+  };
+  dados: {
+    users: Array<Omit<UserRow, 'password_hash' | 'salt'>>;
+    configuracoes: ConfiguracaoRow[];
+    leituras: LeituraRow[];
+    alertas: AlertaRow[];
+    eventos_sistema: EventoSistemaRow[];
+  };
+}
+
+let supabaseInstance: SupabaseClient | null = null;
+let initDbPromise: Promise<SupabaseClient> | null = null;
+let isDbInitialized = false;
+
+function escapeIlike(value: string): string {
+  return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
 
 /**
- * Agenda a gravação em disco para evitar I/O excessivo durante fluxo contínuo
+ * Permite injeção de cliente Supabase mockado exclusivamente em testes automatizados
  */
-export function schedulePersist(): void {
-  if (saveDebounceTimer) return;
-  saveDebounceTimer = setTimeout(() => {
-    saveDebounceTimer = null;
-    persistDatabase();
-  }, 1000);
+export function setSupabaseClientForTest(client: SupabaseClient | null): void {
+  supabaseInstance = client;
+  initDbPromise = null;
+  isDbInitialized = false;
 }
 
 /**
- * Carrega a engine do SQLite WebAssembly de forma ultra-resiliente
- * Dá prioridade ao build inline (WASM embutido em Base64), eliminando o erro ENOENT
- * de sql-wasm.wasm em ambientes serverless da Vercel ou AWS Lambda.
+ * Obtém o cliente singleton do Supabase configurado apenas com credenciais server-side
  */
-async function loadSqlJsEngine() {
-  // 1. Tenta prioritariamente a versão inline com WebAssembly embutido em Base64
-  try {
-    const inlineLoader = (initSqlJsInline && (initSqlJsInline as any).default) || initSqlJsInline;
-    if (typeof inlineLoader === 'function') {
-      const sqlEngine = await inlineLoader();
-      if (sqlEngine && sqlEngine.Database) {
-        return sqlEngine;
-      }
-    }
-  } catch (inlineErr) {
-    console.warn('[DATABASE] Aviso: motor WASM inline falhou, tentando fallback com arquivos em disco:', inlineErr);
+export function getSupabaseClient(): SupabaseClient {
+  if (supabaseInstance) return supabaseInstance;
+
+  const supabaseUrl = process.env.SUPABASE_URL || config.supabaseUrl;
+  const supabaseSecretKey = process.env.SUPABASE_SECRET_KEY || config.supabaseSecretKey;
+
+  if (!supabaseUrl || !supabaseSecretKey) {
+    throw new Error(
+      'Variáveis de ambiente SUPABASE_URL e SUPABASE_SECRET_KEY não configuradas no servidor.'
+    );
   }
 
-  // 2. Se o inline falhar, procura o arquivo binário sql-wasm.wasm nos caminhos possíveis
-  const candidateWasmPaths = [
-    path.join(process.cwd(), 'node_modules', 'sql.js', 'dist', 'sql-wasm.wasm'),
-    path.join('/var/task', 'node_modules', 'sql.js', 'dist', 'sql-wasm.wasm'),
-    path.join('/var/task', 'dist', 'sql-wasm.wasm'),
-    path.resolve(process.cwd(), 'dist', 'sql-wasm.wasm')
-  ];
-
-  for (const candidatePath of candidateWasmPaths) {
-    try {
-      if (fs.existsSync(candidatePath)) {
-        const wasmBinary = fs.readFileSync(candidatePath);
-        const arrayBuffer = wasmBinary.buffer.slice(
-          wasmBinary.byteOffset,
-          wasmBinary.byteOffset + wasmBinary.byteLength
-        ) as ArrayBuffer;
-        return await initSqlJsDefault({ wasmBinary: arrayBuffer });
-      }
-    } catch {}
-  }
-
-  // 3. Fallback padrão com locateFile customizado
-  return await initSqlJsDefault({
-    locateFile: (file: string) => {
-      for (const candidatePath of candidateWasmPaths) {
-        if (candidatePath.endsWith(file) && fs.existsSync(candidatePath)) {
-          return candidatePath;
-        }
-      }
-      return file;
+  supabaseInstance = createClient(supabaseUrl, supabaseSecretKey, {
+    auth: {
+      autoRefreshToken: false,
+      persistSession: false
     }
   });
+
+  return supabaseInstance;
 }
 
-let initDbPromise: Promise<Database> | null = null;
+function throwIfSupabaseError(context: string, error: { message?: string; code?: string } | null): void {
+  if (error) {
+    throw new Error(`[SUPABASE:${context}] ${error.message || 'Erro desconhecido'}`);
+  }
+}
 
 /**
- * Inicializa a conexão SQLite, cria tabelas e insere dados essenciais
+ * Inicializa a conexão com o Supabase, valida as tabelas e executa seeding idempotente
  */
-export async function initDatabase(): Promise<Database> {
-  if (dbInstance) return dbInstance;
+export async function initDatabase(): Promise<SupabaseClient> {
+  if (isDbInitialized && supabaseInstance) return supabaseInstance;
   if (initDbPromise) return initDbPromise;
 
   initDbPromise = (async () => {
-    const SQL = await loadSqlJsEngine();
-    const dir = path.dirname(config.dbPath);
-    if (!fs.existsSync(dir)) {
-      try {
-        fs.mkdirSync(dir, { recursive: true });
-      } catch (err) {
-        console.warn('[DATABASE] Não foi possível criar diretório para banco, usando fallback:', err);
-      }
-    }
+    const client = getSupabaseClient();
 
-  let activeDb: Database;
-  if (fs.existsSync(config.dbPath)) {
-    try {
-      const fileBuffer = fs.readFileSync(config.dbPath);
-      activeDb = new SQL.Database(fileBuffer);
-    } catch (err) {
-      console.warn('[DATABASE] Arquivo SQLite existente corrompido ou inacessível. Criando novo.', err);
-      activeDb = new SQL.Database();
-    }
-  } else {
-    activeDb = new SQL.Database();
-  }
-  dbInstance = activeDb;
+    // Verifica acessibilidade da tabela principal
+    const { error: probeError } = await client
+      .from('configuracoes')
+      .select('chave')
+      .limit(1);
 
-  // Criação das tabelas relacionais
-  activeDb.run(`
-    CREATE TABLE IF NOT EXISTS users (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      username TEXT UNIQUE NOT NULL,
-      password_hash TEXT NOT NULL,
-      salt TEXT NOT NULL,
-      role TEXT NOT NULL DEFAULT 'admin',
-      created_at TEXT NOT NULL,
-      last_login TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS configuracoes (
-      chave TEXT PRIMARY KEY,
-      valor TEXT NOT NULL,
-      descricao TEXT,
-      updated_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS leituras (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      timestamp TEXT NOT NULL,
-      vazao_lmin REAL NOT NULL,
-      litros_incrementais REAL NOT NULL,
-      litros_acumulados REAL NOT NULL,
-      custo_incremental REAL NOT NULL,
-      custo_acumulado REAL NOT NULL,
-      status TEXT NOT NULL,
-      origem TEXT NOT NULL DEFAULT 'real'
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_leituras_timestamp ON leituras(timestamp);
-
-    CREATE TABLE IF NOT EXISTS alertas (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      timestamp TEXT NOT NULL,
-      tipo TEXT NOT NULL,
-      severidade TEXT NOT NULL,
-      descricao TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'ativo',
-      valor_detectado REAL,
-      resolvido_em TEXT
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_alertas_status ON alertas(status);
-
-    CREATE TABLE IF NOT EXISTS eventos_sistema (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      timestamp TEXT NOT NULL,
-      tipo TEXT NOT NULL,
-      mensagem TEXT NOT NULL,
-      detalhe TEXT
-    );
-  `);
-
-  // Seeding de configurações padrão
-  seedDefaultConfig(activeDb);
-
-  // Seeding do usuário administrador inicial se não existir
-  seedAdminUser(activeDb);
-
-  // Persiste a estrutura inicial em disco
-  persistDatabase();
-
-  return activeDb;
-  })();
-
-  return initDbPromise;
-}
-
-/**
- * Insere configurações padrão se ainda não existirem
- */
-function seedDefaultConfig(db: Database) {
-  const defaults = [
-    { chave: 'tarifa_m3', valor: config.defaultTariffM3.toString(), desc: 'Tarifa de água em R$/m³' },
-    { chave: 'tipo_cobranca', valor: 'm3', desc: 'Método de cobrança: m3 (R$/m³) ou litro (R$/L)' },
-    { chave: 'tarifa_litro', valor: (config.defaultTariffM3 / 1000).toFixed(5), desc: 'Custo equivalente por litro em R$' },
-    { chave: 'fator_calibracao', valor: config.defaultCalibrationFactor.toString(), desc: 'Fator de calibração do sensor (ex: 7.5)' },
-    { chave: 'vazao_maxima_lmin', valor: config.defaultMaxFlowLmin.toString(), desc: 'Vazão máxima esperada antes de alerta de ruptura' },
-    { chave: 'tempo_fluxo_continuo_min', valor: config.defaultContinuousFlowLimitMin.toString(), desc: 'Tempo contínuo limite em minutos para alerta de vazamento' },
-    { chave: 'horario_inativo_inicio', valor: '01:00', desc: 'Início do período noturno de baixo consumo' },
-    { chave: 'horario_inativo_fim', valor: '05:00', desc: 'Fim do período noturno de baixo consumo' },
-    { chave: 'intervalo_leitura_ms', valor: config.defaultPollingIntervalMs.toString(), desc: 'Frequência recomendada de polling do frontend' },
-    { chave: 'porta_serial', valor: config.serialPort, desc: 'Porta serial configurada' },
-    { chave: 'taxa_transmissao', valor: config.serialBaudrate.toString(), desc: 'Taxa em bps da porta serial' }
-  ];
-
-  const now = new Date().toISOString();
-  for (const item of defaults) {
-    const existing = db.exec(`SELECT chave FROM configuracoes WHERE chave = '${item.chave}'`);
-    if (existing.length === 0 || existing[0].values.length === 0) {
-      db.run(
-        `INSERT INTO configuracoes (chave, valor, descricao, updated_at) VALUES (?, ?, ?, ?)`,
-        [item.chave, item.valor, item.desc, now]
+    if (probeError) {
+      throw new Error(
+        `Falha ao consultar tabelas no Supabase PostgreSQL (${probeError.message}). Certifique-se de que as 5 tabelas (users, configuracoes, leituras, alertas, eventos_sistema) existem no schema public.`
       );
     }
+
+    await seedDefaultConfig(client);
+    await seedAdminUser(client);
+
+    isDbInitialized = true;
+    return client;
+  })();
+
+  try {
+    return await initDbPromise;
+  } catch (err) {
+    initDbPromise = null;
+    throw err;
   }
 }
 
 /**
- * Cria o usuário administrador inicial
+ * Insere configurações padrão sem sobrescrever parâmetros já ajustados pelo usuário
  */
-function seedAdminUser(db: Database) {
-  const result = db.exec(`SELECT id FROM users WHERE username = '${config.adminUsername}'`);
-  if (result.length === 0 || result[0].values.length === 0) {
+async function seedDefaultConfig(client: SupabaseClient): Promise<void> {
+  const now = new Date().toISOString();
+  const defaults: ConfiguracaoRow[] = [
+    { chave: 'tarifa_m3', valor: config.defaultTariffM3.toString(), descricao: 'Tarifa de água em R$/m³', updated_at: now },
+    { chave: 'tipo_cobranca', valor: 'm3', descricao: 'Método de cobrança: m3 (R$/m³) ou litro (R$/L)', updated_at: now },
+    { chave: 'tarifa_litro', valor: (config.defaultTariffM3 / 1000).toFixed(5), descricao: 'Custo equivalente por litro em R$', updated_at: now },
+    { chave: 'fator_calibracao', valor: config.defaultCalibrationFactor.toString(), descricao: 'Fator de calibração do sensor (ex: 7.5)', updated_at: now },
+    { chave: 'vazao_maxima_lmin', valor: config.defaultMaxFlowLmin.toString(), descricao: 'Vazão máxima esperada antes de alerta de ruptura', updated_at: now },
+    { chave: 'tempo_fluxo_continuo_min', valor: config.defaultContinuousFlowLimitMin.toString(), descricao: 'Tempo contínuo limite em minutos para alerta de vazamento', updated_at: now },
+    { chave: 'horario_inativo_inicio', valor: '01:00', descricao: 'Início do período noturno de baixo consumo', updated_at: now },
+    { chave: 'horario_inativo_fim', valor: '05:00', descricao: 'Fim do período noturno de baixo consumo', updated_at: now },
+    { chave: 'intervalo_leitura_ms', valor: config.defaultPollingIntervalMs.toString(), descricao: 'Frequência recomendada de polling do frontend', updated_at: now },
+    { chave: 'porta_serial', valor: config.serialPort, descricao: 'Porta serial configurada', updated_at: now },
+    { chave: 'taxa_transmissao', valor: config.serialBaudrate.toString(), descricao: 'Taxa em bps da porta serial', updated_at: now }
+  ];
+
+  const { error } = await client
+    .from('configuracoes')
+    .upsert(defaults, { onConflict: 'chave', ignoreDuplicates: true });
+
+  throwIfSupabaseError('seedDefaultConfig', error);
+}
+
+/**
+ * Cria o usuário administrador inicial se ainda não existir
+ */
+async function seedAdminUser(client: SupabaseClient): Promise<void> {
+  const { data: existing, error: selectError } = await client
+    .from('users')
+    .select('id')
+    .eq('username', config.adminUsername)
+    .maybeSingle();
+
+  throwIfSupabaseError('seedAdminUser.select', selectError);
+
+  if (!existing) {
     const salt = generateSalt();
     const hash = hashPassword(config.adminPasswordDefault, salt);
     const now = new Date().toISOString();
-    
-    db.run(
-      `INSERT INTO users (username, password_hash, salt, role, created_at) VALUES (?, ?, ?, ?, ?)`,
-      [config.adminUsername, hash, salt, 'admin', now]
+
+    const { error: insertUserError } = await client
+      .from('users')
+      .insert({
+        username: config.adminUsername,
+        password_hash: hash,
+        salt,
+        role: 'admin',
+        created_at: now
+      });
+
+    // Ignora violação de unicidade (23505) caso duas instâncias serverless inicializem juntas
+    if (insertUserError && insertUserError.code !== '23505') {
+      throwIfSupabaseError('seedAdminUser.insert', insertUserError);
+    }
+
+    if (!insertUserError) {
+      const { error: eventError } = await client
+        .from('eventos_sistema')
+        .insert({
+          timestamp: now,
+          tipo: 'SEGURANCA',
+          mensagem: 'Administrador inicial criado com sucesso',
+          detalhe: `Usuário: ${config.adminUsername}`
+        });
+
+      throwIfSupabaseError('seedAdminUser.event', eventError);
+    }
+  }
+}
+
+// ==============================================================================
+// OPERAÇÕES NA TABELA: users
+// ==============================================================================
+
+export async function findUserByUsername(username: string): Promise<UserRow | null> {
+  const client = getSupabaseClient();
+  const { data, error } = await client
+    .from('users')
+    .select('id, username, password_hash, salt, role, created_at, last_login')
+    .eq('username', username)
+    .maybeSingle();
+
+  throwIfSupabaseError('findUserByUsername', error);
+  return (data as UserRow | null) ?? null;
+}
+
+export async function findUserByUsernameInsensitive(username: string): Promise<UserRow | null> {
+  const client = getSupabaseClient();
+  const { data, error } = await client
+    .from('users')
+    .select('id, username, password_hash, salt, role, created_at, last_login')
+    .ilike('username', escapeIlike(username))
+    .limit(5);
+
+  throwIfSupabaseError('findUserByUsernameInsensitive', error);
+  const rows = (data as UserRow[]) || [];
+  const lower = username.toLowerCase();
+  return rows.find((r) => r.username.toLowerCase() === lower) ?? null;
+}
+
+export async function createUser(input: {
+  username: string;
+  password_hash: string;
+  salt: string;
+  role: string;
+  created_at: string;
+  last_login?: string | null;
+}): Promise<UserRow> {
+  const client = getSupabaseClient();
+  const { data, error } = await client
+    .from('users')
+    .insert({
+      username: input.username,
+      password_hash: input.password_hash,
+      salt: input.salt,
+      role: input.role,
+      created_at: input.created_at,
+      last_login: input.last_login ?? null
+    })
+    .select('id, username, password_hash, salt, role, created_at, last_login')
+    .single();
+
+  throwIfSupabaseError('createUser', error);
+  return data as UserRow;
+}
+
+export async function updateUserLastLogin(id: number, lastLogin: string): Promise<void> {
+  const client = getSupabaseClient();
+  const { error } = await client
+    .from('users')
+    .update({ last_login: lastLogin })
+    .eq('id', id);
+
+  throwIfSupabaseError('updateUserLastLogin', error);
+}
+
+export async function updateUserPassword(
+  id: number,
+  passwordHash: string,
+  salt: string,
+  lastLogin: string
+): Promise<void> {
+  const client = getSupabaseClient();
+  const { error } = await client
+    .from('users')
+    .update({
+      password_hash: passwordHash,
+      salt,
+      last_login: lastLogin
+    })
+    .eq('id', id);
+
+  throwIfSupabaseError('updateUserPassword', error);
+}
+
+// ==============================================================================
+// OPERAÇÕES NA TABELA: configuracoes
+// ==============================================================================
+
+export async function getConfigValue(chave: string): Promise<string | null> {
+  const client = getSupabaseClient();
+  const { data, error } = await client
+    .from('configuracoes')
+    .select('valor')
+    .eq('chave', chave)
+    .maybeSingle();
+
+  throwIfSupabaseError('getConfigValue', error);
+  return data ? String((data as { valor: string }).valor) : null;
+}
+
+export async function getAllConfigs(): Promise<ConfiguracaoRow[]> {
+  const client = getSupabaseClient();
+  const { data, error } = await client
+    .from('configuracoes')
+    .select('chave, valor, descricao, updated_at')
+    .order('chave', { ascending: true });
+
+  throwIfSupabaseError('getAllConfigs', error);
+  return (data as ConfiguracaoRow[]) || [];
+}
+
+export async function updateConfigValues(
+  updates: Record<string, string>,
+  updatedAt: string = new Date().toISOString()
+): Promise<void> {
+  const client = getSupabaseClient();
+
+  for (const [chave, valor] of Object.entries(updates)) {
+    const { data: updatedRows, error: updateError } = await client
+      .from('configuracoes')
+      .update({ valor, updated_at: updatedAt })
+      .eq('chave', chave)
+      .select('chave');
+
+    throwIfSupabaseError('updateConfigValues.update', updateError);
+
+    if (!updatedRows || updatedRows.length === 0) {
+      const { error: insertError } = await client
+        .from('configuracoes')
+        .insert({
+          chave,
+          valor,
+          descricao: null,
+          updated_at: updatedAt
+        });
+
+      throwIfSupabaseError('updateConfigValues.insert', insertError);
+    }
+  }
+}
+
+// ==============================================================================
+// OPERAÇÕES NA TABELA: leituras
+// ==============================================================================
+
+export async function getLastLeitura(): Promise<LeituraRow | null> {
+  const client = getSupabaseClient();
+  const { data, error } = await client
+    .from('leituras')
+    .select('id, timestamp, vazao_lmin, litros_incrementais, litros_acumulados, custo_incremental, custo_acumulado, status, origem')
+    .order('id', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  throwIfSupabaseError('getLastLeitura', error);
+  return (data as LeituraRow | null) ?? null;
+}
+
+export async function insertLeitura(leitura: Omit<LeituraRow, 'id'>): Promise<void> {
+  const client = getSupabaseClient();
+  const { error } = await client
+    .from('leituras')
+    .insert(leitura);
+
+  throwIfSupabaseError('insertLeitura', error);
+}
+
+export async function getTodayLitersSum(todayIsoPrefix: string): Promise<number> {
+  const client = getSupabaseClient();
+  const startIso = `${todayIsoPrefix}T00:00:00.000Z`;
+  const startMs = Date.parse(startIso);
+  const endIso = Number.isNaN(startMs)
+    ? `${todayIsoPrefix}T23:59:59.999Z`
+    : new Date(startMs + 24 * 60 * 60 * 1000).toISOString();
+
+  let total = 0;
+  let offset = 0;
+  const batchSize = 1000;
+
+  while (true) {
+    const { data, error } = await client
+      .from('leituras')
+      .select('litros_incrementais')
+      .gte('timestamp', startIso)
+      .lt('timestamp', endIso)
+      .order('id', { ascending: true })
+      .range(offset, offset + batchSize - 1);
+
+    throwIfSupabaseError('getTodayLitersSum', error);
+    const rows = (data as Array<{ litros_incrementais: number }>) || [];
+    for (const row of rows) {
+      total += Number(row.litros_incrementais) || 0;
+    }
+
+    if (rows.length < batchSize) break;
+    offset += batchSize;
+  }
+
+  return total;
+}
+
+export async function getLeiturasPaginated(params: {
+  page: number;
+  limit: number;
+  periodo: string;
+}): Promise<{ itens: LeituraRow[]; totalRegistros: number }> {
+  const client = getSupabaseClient();
+  const { page, limit, periodo } = params;
+  const offset = (page - 1) * limit;
+
+  let query = client
+    .from('leituras')
+    .select(
+      'id, timestamp, vazao_lmin, litros_incrementais, litros_acumulados, custo_incremental, custo_acumulado, status, origem',
+      { count: 'exact' }
     );
 
-    db.run(
-      `INSERT INTO eventos_sistema (timestamp, tipo, mensagem, detalhe) VALUES (?, ?, ?, ?)`,
-      [now, 'SEGURANCA', 'Administrador inicial criado com sucesso', `Usuário: ${config.adminUsername}`]
-    );
+  if (periodo === 'hoje') {
+    const today = new Date().toISOString().slice(0, 10);
+    const startIso = `${today}T00:00:00.000Z`;
+    const endIso = new Date(Date.parse(startIso) + 24 * 60 * 60 * 1000).toISOString();
+    query = query.gte('timestamp', startIso).lt('timestamp', endIso);
+  } else if (periodo === '7dias') {
+    const sevenDaysAgoIso = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+    query = query.gte('timestamp', sevenDaysAgoIso);
   }
+
+  const { data, count, error } = await query
+    .order('id', { ascending: false })
+    .range(offset, offset + limit - 1);
+
+  throwIfSupabaseError('getLeiturasPaginated', error);
+
+  return {
+    itens: (data as LeituraRow[]) || [],
+    totalRegistros: count ?? 0
+  };
 }
 
-/**
- * Executa uma consulta e retorna todos os registros mapeados em objetos
- */
-export function queryAll<T = any>(sql: string, params: SqlValue[] = []): T[] {
-  if (!dbInstance) throw new Error('Banco de dados SQLite não inicializado');
-  const stmt = dbInstance.prepare(sql);
-  if (params && params.length > 0) {
-    stmt.bind(params);
-  }
-  const results: T[] = [];
-  while (stmt.step()) {
-    results.push(stmt.getAsObject() as unknown as T);
-  }
-  stmt.free();
-  return results;
+// ==============================================================================
+// OPERAÇÕES NA TABELA: alertas
+// ==============================================================================
+
+export async function getActiveAlertsCount(): Promise<number> {
+  const client = getSupabaseClient();
+  const { count, error } = await client
+    .from('alertas')
+    .select('id', { count: 'exact', head: true })
+    .eq('status', 'ativo');
+
+  throwIfSupabaseError('getActiveAlertsCount', error);
+  return count ?? 0;
 }
 
-/**
- * Executa uma consulta e retorna um único registro ou null
- */
-export function queryOne<T = any>(sql: string, params: SqlValue[] = []): T | null {
-  const rows = queryAll<T>(sql, params);
-  return rows.length > 0 ? rows[0] : null;
+export async function getActiveAlerts(): Promise<AlertaRow[]> {
+  const client = getSupabaseClient();
+  const { data, error } = await client
+    .from('alertas')
+    .select('id, timestamp, tipo, severidade, descricao, status, valor_detectado, resolvido_em')
+    .eq('status', 'ativo')
+    .order('id', { ascending: false });
+
+  throwIfSupabaseError('getActiveAlerts', error);
+  return (data as AlertaRow[]) || [];
 }
 
-/**
- * Executa uma instrução SQL (INSERT, UPDATE, DELETE)
- */
-export function run(sql: string, params: SqlValue[] = []): { changes: number } {
-  if (!dbInstance) throw new Error('Banco de dados SQLite não inicializado');
-  dbInstance.run(sql, params);
-  const changes = dbInstance.getRowsModified();
-  schedulePersist();
-  return { changes };
+export async function getAlertHistory(limit: number = 50): Promise<AlertaRow[]> {
+  const client = getSupabaseClient();
+  const { data, error } = await client
+    .from('alertas')
+    .select('id, timestamp, tipo, severidade, descricao, status, valor_detectado, resolvido_em')
+    .neq('status', 'ativo')
+    .order('id', { ascending: false })
+    .limit(limit);
+
+  throwIfSupabaseError('getAlertHistory', error);
+  return (data as AlertaRow[]) || [];
 }
 
-/**
- * Realiza backup do banco para arquivo com timestamp (compatível com Vercel/Serverless e ambientes locais)
- */
-export function createBackup(): string {
-  persistDatabase();
-  const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const isServerless = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.LAMBDA_TASK_ROOT);
-  const baseDir = isServerless ? '/tmp' : path.resolve(process.cwd(), 'data');
-  const backupDir = path.join(baseDir, 'backups');
+export async function findRecentActiveAlert(
+  tipo: string,
+  sinceIso: string
+): Promise<{ id: number } | null> {
+  const client = getSupabaseClient();
+  const { data, error } = await client
+    .from('alertas')
+    .select('id')
+    .eq('tipo', tipo)
+    .eq('status', 'ativo')
+    .gte('timestamp', sinceIso)
+    .order('id', { ascending: false })
+    .limit(1)
+    .maybeSingle();
 
-  try {
-    if (!fs.existsSync(backupDir)) {
-      fs.mkdirSync(backupDir, { recursive: true });
+  throwIfSupabaseError('findRecentActiveAlert', error);
+  return (data as { id: number } | null) ?? null;
+}
+
+export async function insertAlert(
+  alerta: Omit<AlertaRow, 'id' | 'resolvido_em'>
+): Promise<void> {
+  const client = getSupabaseClient();
+  const { error } = await client
+    .from('alertas')
+    .insert({
+      timestamp: alerta.timestamp,
+      tipo: alerta.tipo,
+      severidade: alerta.severidade,
+      descricao: alerta.descricao,
+      status: alerta.status,
+      valor_detectado: alerta.valor_detectado
+    });
+
+  throwIfSupabaseError('insertAlert', error);
+}
+
+export async function updateAlertStatus(
+  id: number,
+  status: string,
+  resolvidoEm: string | null
+): Promise<void> {
+  const client = getSupabaseClient();
+  const { error } = await client
+    .from('alertas')
+    .update({ status, resolvido_em: resolvidoEm })
+    .eq('id', id);
+
+  throwIfSupabaseError('updateAlertStatus', error);
+}
+
+export async function resolveAllActiveAlerts(resolvidoEm: string): Promise<void> {
+  const client = getSupabaseClient();
+  const { error } = await client
+    .from('alertas')
+    .update({ status: 'resolvido', resolvido_em: resolvidoEm })
+    .eq('status', 'ativo');
+
+  throwIfSupabaseError('resolveAllActiveAlerts', error);
+}
+
+export async function deleteAllAlerts(): Promise<void> {
+  const client = getSupabaseClient();
+  const { error } = await client
+    .from('alertas')
+    .delete()
+    .gte('id', 0);
+
+  throwIfSupabaseError('deleteAllAlerts', error);
+}
+
+export async function deleteAlertsByValue(valorDetectado: number): Promise<void> {
+  const client = getSupabaseClient();
+  const { error } = await client
+    .from('alertas')
+    .delete()
+    .eq('valor_detectado', valorDetectado);
+
+  throwIfSupabaseError('deleteAlertsByValue', error);
+}
+
+// ==============================================================================
+// OPERAÇÕES NA TABELA: eventos_sistema
+// ==============================================================================
+
+export async function insertSystemEvent(evento: Omit<EventoSistemaRow, 'id'>): Promise<void> {
+  const client = getSupabaseClient();
+  const { error } = await client
+    .from('eventos_sistema')
+    .insert(evento);
+
+  throwIfSupabaseError('insertSystemEvent', error);
+}
+
+// ==============================================================================
+// EXPORTAÇÃO / SNAPSHOT DOS DADOS NO SUPABASE (SEM DISCO LOCAL OU /tmp)
+// ==============================================================================
+
+export async function createBackup(): Promise<BackupSnapshot> {
+  const client = getSupabaseClient();
+  const nowIso = new Date().toISOString();
+  const timestampSlug = nowIso.replace(/[:.]/g, '-');
+
+  const [usersRes, configsRes, leiturasRes, alertasRes, eventosRes] = await Promise.all([
+    client.from('users').select('id, username, role, created_at, last_login').order('id', { ascending: true }),
+    client.from('configuracoes').select('chave, valor, descricao, updated_at').order('chave', { ascending: true }),
+    client.from('leituras').select('id, timestamp, vazao_lmin, litros_incrementais, litros_acumulados, custo_incremental, custo_acumulado, status, origem').order('id', { ascending: false }).limit(5000),
+    client.from('alertas').select('id, timestamp, tipo, severidade, descricao, status, valor_detectado, resolvido_em').order('id', { ascending: false }).limit(1000),
+    client.from('eventos_sistema').select('id, timestamp, tipo, mensagem, detalhe').order('id', { ascending: false }).limit(1000)
+  ]);
+
+  throwIfSupabaseError('createBackup.users', usersRes.error);
+  throwIfSupabaseError('createBackup.configuracoes', configsRes.error);
+  throwIfSupabaseError('createBackup.leituras', leiturasRes.error);
+  throwIfSupabaseError('createBackup.alertas', alertasRes.error);
+  throwIfSupabaseError('createBackup.eventos_sistema', eventosRes.error);
+
+  const users = (usersRes.data as Array<Omit<UserRow, 'password_hash' | 'salt'>>) || [];
+  const configuracoes = (configsRes.data as ConfiguracaoRow[]) || [];
+  const leituras = (leiturasRes.data as LeituraRow[]) || [];
+  const alertas = (alertasRes.data as AlertaRow[]) || [];
+  const eventos_sistema = (eventosRes.data as EventoSistemaRow[]) || [];
+
+  return {
+    nomeArquivo: `sgh_supabase_backup_${timestampSlug}.json`,
+    timestamp: nowIso,
+    contagens: {
+      users: users.length,
+      configuracoes: configuracoes.length,
+      leituras: leituras.length,
+      alertas: alertas.length,
+      eventos_sistema: eventos_sistema.length
+    },
+    dados: {
+      users,
+      configuracoes,
+      leituras,
+      alertas,
+      eventos_sistema
     }
-    const backupPath = path.join(backupDir, `sgh_backup_${timestamp}.sqlite3`);
-    if (dbInstance) {
-      const data = dbInstance.export();
-      fs.writeFileSync(backupPath, Buffer.from(data));
-      return backupPath;
-    } else if (fs.existsSync(config.dbPath)) {
-      fs.copyFileSync(config.dbPath, backupPath);
-      return backupPath;
-    }
-  } catch (err) {
-    // Fallback de segurança para /tmp direto
-    const fallbackPath = path.join('/tmp', `sgh_backup_${timestamp}.sqlite3`);
-    if (dbInstance) {
-      fs.writeFileSync(fallbackPath, Buffer.from(dbInstance.export()));
-      return fallbackPath;
-    }
-  }
-  return path.join('/tmp', `sgh_backup_${timestamp}.sqlite3`);
+  };
 }
-

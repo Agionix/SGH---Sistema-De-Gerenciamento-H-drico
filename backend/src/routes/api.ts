@@ -1,5 +1,24 @@
 import { Router, Request, Response } from 'express';
-import { queryOne, queryAll, run, createBackup } from '../database/db.js';
+import {
+  findUserByUsername,
+  findUserByUsernameInsensitive,
+  createUser,
+  updateUserLastLogin,
+  updateUserPassword,
+  getConfigValue,
+  getAllConfigs,
+  updateConfigValues,
+  getTodayLitersSum,
+  getLeiturasPaginated,
+  getActiveAlertsCount,
+  getActiveAlerts,
+  getAlertHistory,
+  updateAlertStatus,
+  resolveAllActiveAlerts,
+  deleteAllAlerts,
+  insertSystemEvent,
+  createBackup
+} from '../database/db.js';
 import {
   generateSalt,
   hashPassword,
@@ -26,18 +45,25 @@ export const apiRouter = Router();
 /**
  * GET /api/saude — Diagnóstico do servidor e estado da aplicação
  */
-apiRouter.get('/saude', (_req: Request, res: Response) => {
-  const serialStatus = serialService.getStatus();
-  res.json({
-    sucesso: true,
-    sistema: 'SGH — Sistema de Gerenciamento Hidráulico',
-    status: 'operacional',
-    timestamp: new Date().toISOString(),
-    uptimeSegundos: Math.floor(process.uptime()),
-    memoriaMb: Math.round(process.memoryUsage().heapUsed / 1024 / 1024),
-    modoOffline: true,
-    serialConectado: serialStatus.connected
-  });
+apiRouter.get('/saude', async (_req: Request, res: Response) => {
+  try {
+    const serialStatus = await serialService.getStatus();
+    res.json({
+      sucesso: true,
+      sistema: 'SGH — Sistema de Gerenciamento Hidráulico',
+      status: 'operacional',
+      bancoDados: 'supabase',
+      timestamp: new Date().toISOString(),
+      uptimeSegundos: Math.floor(process.uptime()),
+      memoriaMb: Math.round(process.memoryUsage().heapUsed / 1024 / 1024),
+      serialConectado: serialStatus.connected
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      sucesso: false,
+      erro: `Falha no diagnóstico do servidor: ${err.message}`
+    });
+  }
 });
 
 /**
@@ -77,212 +103,215 @@ apiRouter.get('/sessao', (req: Request, res: Response) => {
 /**
  * POST /api/login — Autenticação de usuário com limitação de tentativas
  */
-apiRouter.post('/login', (req: Request, res: Response): void => {
-  const { username, password } = req.body;
-  const clientIp = req.ip || req.socket.remoteAddress || 'unknown_ip';
-  const rateLimitKey = `${clientIp}_${username || ''}`;
+apiRouter.post('/login', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { username, password } = req.body;
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown_ip';
+    const rateLimitKey = `${clientIp}_${username || ''}`;
 
-  if (!username || !password || typeof username !== 'string' || typeof password !== 'string') {
-    res.status(400).json({
-      sucesso: false,
-      erro: 'Nome de usuário e senha são obrigatórios.'
-    });
-    return;
-  }
+    if (!username || !password || typeof username !== 'string' || typeof password !== 'string') {
+      res.status(400).json({
+        sucesso: false,
+        erro: 'Nome de usuário e senha são obrigatórios.'
+      });
+      return;
+    }
 
-  // Verifica proteção contra força bruta
-  const rateCheck = checkLoginRateLimit(rateLimitKey);
-  if (!rateCheck.allowed) {
-    res.status(429).json({
-      sucesso: false,
-      erro: `Muitas tentativas incorretas. Acesso bloqueado por segurança por mais ${rateCheck.waitMinutes} minuto(s).`
-    });
-    return;
-  }
+    // Verifica proteção contra força bruta
+    const rateCheck = checkLoginRateLimit(rateLimitKey);
+    if (!rateCheck.allowed) {
+      res.status(429).json({
+        sucesso: false,
+        erro: `Muitas tentativas incorretas. Acesso bloqueado por segurança por mais ${rateCheck.waitMinutes} minuto(s).`
+      });
+      return;
+    }
 
-  // Busca usuário no banco SQLite
-  const user = queryOne(
-    `SELECT id, username, password_hash, salt, role FROM users WHERE username = ?`,
-    [username.trim()]
-  );
+    // Busca usuário no Supabase
+    const user = await findUserByUsername(username.trim());
 
-  if (!user || !verifyPassword(password, user.password_hash, user.salt)) {
-    const attempt = recordFailedLogin(rateLimitKey);
-    const msg = attempt.blocked
-      ? 'Senha incorreta. Limite excedido! Conta temporariamente bloqueada por 5 minutos.'
-      : `Credenciais inválidas. Tentativas restantes antes do bloqueio: ${attempt.remainingAttempts}`;
+    if (!user || !verifyPassword(password, user.password_hash, user.salt)) {
+      const attempt = recordFailedLogin(rateLimitKey);
+      const msg = attempt.blocked
+        ? 'Senha incorreta. Limite excedido! Conta temporariamente bloqueada por 5 minutos.'
+        : `Credenciais inválidas. Tentativas restantes antes do bloqueio: ${attempt.remainingAttempts}`;
 
-    run(
-      `INSERT INTO eventos_sistema (timestamp, tipo, mensagem, detalhe) VALUES (?, 'AUTH', 'LOGIN_FALHOU', ?)`,
-      [new Date().toISOString(), `Falha de login para o usuário: ${username}`]
-    );
+      await insertSystemEvent({
+        timestamp: new Date().toISOString(),
+        tipo: 'AUTH',
+        mensagem: 'LOGIN_FALHOU',
+        detalhe: `Falha de login para o usuário: ${username}`
+      });
 
-    res.status(401).json({
-      sucesso: false,
-      erro: msg
-    });
-    return;
-  }
+      res.status(401).json({
+        sucesso: false,
+        erro: msg
+      });
+      return;
+    }
 
-  // Sucesso no login: reseta limites de tentativa
-  resetLoginAttempts(rateLimitKey);
+    // Sucesso no login: reseta limites de tentativa
+    resetLoginAttempts(rateLimitKey);
 
-  // Atualiza último login do usuário
-  run(`UPDATE users SET last_login = ? WHERE id = ?`, [new Date().toISOString(), user.id]);
+    const nowIso = new Date().toISOString();
+    await updateUserLastLogin(user.id, nowIso);
 
-  // Cria token de sessão seguro
-  const token = createSession({
-    id: user.id,
-    username: user.username,
-    role: user.role
-  });
-
-  // Grava cookie HttpOnly permanente (com suporte a HTTPS e iframes)
-  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https' || process.env.NODE_ENV === 'production';
-  res.cookie('sgh_session', token, {
-    httpOnly: true,
-    secure: isHttps,
-    sameSite: isHttps ? 'none' : 'lax',
-    path: '/',
-    maxAge: 365 * 24 * 60 * 60 * 1000 // 1 ano de persistência contínua
-  });
-
-  run(
-    `INSERT INTO eventos_sistema (timestamp, tipo, mensagem, detalhe) VALUES (?, 'AUTH', 'LOGIN_SUCESSO', ?)`,
-    [new Date().toISOString(), `Usuário ${user.username} autenticado com sucesso`]
-  );
-
-  res.json({
-    sucesso: true,
-    mensagem: 'Login realizado com sucesso.',
-    usuario: {
+    // Cria token de sessão seguro
+    const token = createSession({
       id: user.id,
       username: user.username,
       role: user.role
-    },
-    token
-  });
+    });
+
+    // Grava cookie HttpOnly permanente (com suporte a HTTPS e iframes)
+    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https' || process.env.NODE_ENV === 'production';
+    res.cookie('sgh_session', token, {
+      httpOnly: true,
+      secure: isHttps,
+      sameSite: isHttps ? 'none' : 'lax',
+      path: '/',
+      maxAge: 365 * 24 * 60 * 60 * 1000
+    });
+
+    await insertSystemEvent({
+      timestamp: nowIso,
+      tipo: 'AUTH',
+      mensagem: 'LOGIN_SUCESSO',
+      detalhe: `Usuário ${user.username} autenticado com sucesso`
+    });
+
+    res.json({
+      sucesso: true,
+      mensagem: 'Login realizado com sucesso.',
+      usuario: {
+        id: user.id,
+        username: user.username,
+        role: user.role
+      },
+      token
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      sucesso: false,
+      erro: `Erro ao autenticar usuário: ${err.message}`
+    });
+  }
 });
 
 /**
  * POST /api/registro — Criação de nova conta de usuário
  */
-apiRouter.post('/registro', (req: Request, res: Response): void => {
-  const { username, password, confirmPassword } = req.body;
+apiRouter.post('/registro', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { username, password, confirmPassword } = req.body;
 
-  if (!username || typeof username !== 'string' || !username.trim()) {
-    res.status(400).json({
-      sucesso: false,
-      erro: 'Nome de usuário é obrigatório.'
+    if (!username || typeof username !== 'string' || !username.trim()) {
+      res.status(400).json({
+        sucesso: false,
+        erro: 'Nome de usuário é obrigatório.'
+      });
+      return;
+    }
+
+    const cleanUsername = username.trim();
+
+    if (cleanUsername.length < 3) {
+      res.status(400).json({
+        sucesso: false,
+        erro: 'O nome de usuário deve conter pelo menos 3 caracteres.'
+      });
+      return;
+    }
+
+    if (!/^[a-zA-Z0-9_.-]+$/.test(cleanUsername)) {
+      res.status(400).json({
+        sucesso: false,
+        erro: 'Nome de usuário deve conter apenas letras, números, ponto, hífen ou underline.'
+      });
+      return;
+    }
+
+    if (!password || typeof password !== 'string' || password.length < 4) {
+      res.status(400).json({
+        sucesso: false,
+        erro: 'A senha deve conter no mínimo 4 caracteres.'
+      });
+      return;
+    }
+
+    if (confirmPassword !== undefined && password !== confirmPassword) {
+      res.status(400).json({
+        sucesso: false,
+        erro: 'A confirmação de senha não confere com a senha digitada.'
+      });
+      return;
+    }
+
+    // Verifica se o usuário já existe no Supabase
+    const existingUser = await findUserByUsernameInsensitive(cleanUsername);
+
+    if (existingUser) {
+      res.status(409).json({
+        sucesso: false,
+        erro: 'Este nome de usuário já está em uso. Por favor, escolha outro.'
+      });
+      return;
+    }
+
+    // Gera salt e hash scrypt
+    const salt = generateSalt();
+    const passwordHash = hashPassword(password, salt);
+    const now = new Date().toISOString();
+
+    // Insere novo usuário no Supabase com perfil 'operador'
+    const newUser = await createUser({
+      username: cleanUsername,
+      password_hash: passwordHash,
+      salt,
+      role: 'operador',
+      created_at: now,
+      last_login: now
     });
-    return;
-  }
 
-  const cleanUsername = username.trim();
-
-  if (cleanUsername.length < 3) {
-    res.status(400).json({
-      sucesso: false,
-      erro: 'O nome de usuário deve conter pelo menos 3 caracteres.'
-    });
-    return;
-  }
-
-  if (!/^[a-zA-Z0-9_.-]+$/.test(cleanUsername)) {
-    res.status(400).json({
-      sucesso: false,
-      erro: 'Nome de usuário deve conter apenas letras, números, ponto, hífen ou underline.'
-    });
-    return;
-  }
-
-  if (!password || typeof password !== 'string' || password.length < 4) {
-    res.status(400).json({
-      sucesso: false,
-      erro: 'A senha deve conter no mínimo 4 caracteres.'
-    });
-    return;
-  }
-
-  if (confirmPassword !== undefined && password !== confirmPassword) {
-    res.status(400).json({
-      sucesso: false,
-      erro: 'A confirmação de senha não confere com a senha digitada.'
-    });
-    return;
-  }
-
-  // Verifica se o usuário já existe no banco
-  const existingUser = queryOne(
-    `SELECT id FROM users WHERE LOWER(username) = LOWER(?)`,
-    [cleanUsername]
-  );
-
-  if (existingUser) {
-    res.status(409).json({
-      sucesso: false,
-      erro: 'Este nome de usuário já está em uso. Por favor, escolha outro.'
-    });
-    return;
-  }
-
-  // Gera salt e hash scrypt
-  const salt = generateSalt();
-  const passwordHash = hashPassword(password, salt);
-  const now = new Date().toISOString();
-
-  // Insere novo usuário no SQLite com perfil 'operador'
-  run(
-    `INSERT INTO users (username, password_hash, salt, role, created_at, last_login)
-     VALUES (?, ?, ?, 'operador', ?, ?)`,
-    [cleanUsername, passwordHash, salt, now, now]
-  );
-
-  // Busca o usuário recém-criado para obter o ID
-  const newUser = queryOne<{ id: number; username: string; role: string }>(
-    `SELECT id, username, role FROM users WHERE username = ?`,
-    [cleanUsername]
-  );
-
-  if (!newUser) {
-    res.status(500).json({
-      sucesso: false,
-      erro: 'Erro interno ao salvar novo usuário.'
-    });
-    return;
-  }
-
-  // Cria sessão e faz login automático
-  const token = createSession({
-    id: newUser.id,
-    username: newUser.username,
-    role: newUser.role
-  });
-
-  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https' || process.env.NODE_ENV === 'production';
-  res.cookie('sgh_session', token, {
-    httpOnly: true,
-    secure: isHttps,
-    sameSite: isHttps ? 'none' : 'lax',
-    path: '/',
-    maxAge: 365 * 24 * 60 * 60 * 1000 // 1 ano de persistência contínua
-  });
-
-  run(
-    `INSERT INTO eventos_sistema (timestamp, tipo, mensagem, detalhe) VALUES (?, 'AUTH', 'NOVO_CADASTRO', ?)`,
-    [now, `Novo usuário cadastrado: ${newUser.username} (perfil: ${newUser.role})`]
-  );
-
-  res.status(201).json({
-    sucesso: true,
-    mensagem: 'Conta criada com sucesso!',
-    usuario: {
+    // Cria sessão e faz login automático
+    const token = createSession({
       id: newUser.id,
       username: newUser.username,
       role: newUser.role
-    },
-    token
-  });
+    });
+
+    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https' || process.env.NODE_ENV === 'production';
+    res.cookie('sgh_session', token, {
+      httpOnly: true,
+      secure: isHttps,
+      sameSite: isHttps ? 'none' : 'lax',
+      path: '/',
+      maxAge: 365 * 24 * 60 * 60 * 1000
+    });
+
+    await insertSystemEvent({
+      timestamp: now,
+      tipo: 'AUTH',
+      mensagem: 'NOVO_CADASTRO',
+      detalhe: `Novo usuário cadastrado: ${newUser.username} (perfil: ${newUser.role})`
+    });
+
+    res.status(201).json({
+      sucesso: true,
+      mensagem: 'Conta criada com sucesso!',
+      usuario: {
+        id: newUser.id,
+        username: newUser.username,
+        role: newUser.role
+      },
+      token
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      sucesso: false,
+      erro: `Erro interno ao salvar novo usuário: ${err.message}`
+    });
+  }
 });
 
 // Código temporário de recuperação em memória
@@ -300,7 +329,7 @@ apiRouter.get('/recuperar-conta/codigo', (_req: Request, res: Response) => {
     const randomCode = Math.floor(100000 + Math.random() * 900000).toString();
     activeRecoveryCode = {
       codigo: randomCode,
-      expiraEm: now + 15 * 60 * 1000 // 15 minutos de validade
+      expiraEm: now + 15 * 60 * 1000
     };
   }
 
@@ -318,106 +347,107 @@ apiRouter.get('/recuperar-conta/codigo', (_req: Request, res: Response) => {
 /**
  * POST /api/recuperar-conta — Redefinição de senha facilitada (Código de 6 dígitos, PIN 1234 ou Chave Mestra)
  */
-apiRouter.post('/recuperar-conta', (req: Request, res: Response): void => {
-  const { username, recoveryKey, codigo, pin, codigoSeguranca, newPassword, confirmPassword } = req.body;
-  const suppliedCode = String(codigo || pin || codigoSeguranca || recoveryKey || '').trim();
+apiRouter.post('/recuperar-conta', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { username, recoveryKey, codigo, pin, codigoSeguranca, newPassword, confirmPassword } = req.body;
+    const suppliedCode = String(codigo || pin || codigoSeguranca || recoveryKey || '').trim();
 
-  if (!username || typeof username !== 'string' || !username.trim()) {
-    res.status(400).json({ sucesso: false, erro: 'Informe o nome de usuário que deseja recuperar.' });
-    return;
-  }
+    if (!username || typeof username !== 'string' || !username.trim()) {
+      res.status(400).json({ sucesso: false, erro: 'Informe o nome de usuário que deseja recuperar.' });
+      return;
+    }
 
-  const cleanUsername = username.trim();
+    const cleanUsername = username.trim();
 
-  if (!suppliedCode) {
-    res.status(400).json({ sucesso: false, erro: 'Informe o código de segurança de 6 dígitos ou o PIN 1234.' });
-    return;
-  }
+    if (!suppliedCode) {
+      res.status(400).json({ sucesso: false, erro: 'Informe o código de segurança de 6 dígitos ou o PIN 1234.' });
+      return;
+    }
 
-  // Validação: aceita o código temporário ativo, o PIN padrão 1234 ou a chave mestra
-  const isCodeValid = (activeRecoveryCode && suppliedCode === activeRecoveryCode.codigo && Date.now() <= activeRecoveryCode.expiraEm);
-  const isPinValid = (suppliedCode === '1234');
-  const isMasterKeyValid = (suppliedCode === config.masterRecoveryKey);
+    const isCodeValid = (activeRecoveryCode && suppliedCode === activeRecoveryCode.codigo && Date.now() <= activeRecoveryCode.expiraEm);
+    const isPinValid = (suppliedCode === '1234');
+    const isMasterKeyValid = (suppliedCode === config.masterRecoveryKey);
 
-  if (!isCodeValid && !isPinValid && !isMasterKeyValid) {
-    run(
-      `INSERT INTO eventos_sistema (timestamp, tipo, mensagem, detalhe) VALUES (?, 'SEGURANCA', 'FALHA_RECUPERACAO', ?)`,
-      [new Date().toISOString(), `Tentativa inválida de recuperação com código incorreto para: ${cleanUsername}`]
-    );
-    res.status(401).json({
-      sucesso: false,
-      erro: 'Código ou PIN de recuperação incorreto. Use o código exibido na tela ou o PIN padrão 1234.'
+    if (!isCodeValid && !isPinValid && !isMasterKeyValid) {
+      await insertSystemEvent({
+        timestamp: new Date().toISOString(),
+        tipo: 'SEGURANCA',
+        mensagem: 'FALHA_RECUPERACAO',
+        detalhe: `Tentativa inválida de recuperação com código incorreto para: ${cleanUsername}`
+      });
+      res.status(401).json({
+        sucesso: false,
+        erro: 'Código ou PIN de recuperação incorreto. Use o código exibido na tela ou o PIN padrão 1234.'
+      });
+      return;
+    }
+
+    if (!newPassword || typeof newPassword !== 'string' || newPassword.length < 4) {
+      res.status(400).json({ sucesso: false, erro: 'A nova senha deve conter no mínimo 4 caracteres.' });
+      return;
+    }
+
+    if (confirmPassword !== undefined && newPassword !== confirmPassword) {
+      res.status(400).json({ sucesso: false, erro: 'A confirmação de senha não confere com a nova senha digitada.' });
+      return;
+    }
+
+    // Localiza o usuário no Supabase
+    const user = await findUserByUsernameInsensitive(cleanUsername);
+
+    if (!user) {
+      res.status(404).json({
+        sucesso: false,
+        erro: `Usuário '${cleanUsername}' não encontrado no banco de dados.`
+      });
+      return;
+    }
+
+    // Gera novo salt e hash criptográfico seguro via scrypt
+    const salt = generateSalt();
+    const passwordHash = hashPassword(newPassword, salt);
+    const now = new Date().toISOString();
+
+    await updateUserPassword(user.id, passwordHash, salt, now);
+
+    await insertSystemEvent({
+      timestamp: now,
+      tipo: 'AUTH',
+      mensagem: 'SENHA_REDEFINIDA',
+      detalhe: `Senha do usuário ${user.username} redefinida com sucesso via chave de recuperação`
     });
-    return;
-  }
 
-  if (!newPassword || typeof newPassword !== 'string' || newPassword.length < 4) {
-    res.status(400).json({ sucesso: false, erro: 'A nova senha deve conter no mínimo 4 caracteres.' });
-    return;
-  }
-
-  if (confirmPassword !== undefined && newPassword !== confirmPassword) {
-    res.status(400).json({ sucesso: false, erro: 'A confirmação de senha não confere com a nova senha digitada.' });
-    return;
-  }
-
-  // Localiza o usuário no SQLite
-  const user = queryOne<{ id: number; username: string; role: string }>(
-    `SELECT id, username, role FROM users WHERE LOWER(username) = LOWER(?)`,
-    [cleanUsername]
-  );
-
-  if (!user) {
-    res.status(404).json({
-      sucesso: false,
-      erro: `Usuário '${cleanUsername}' não encontrado no banco de dados local.`
-    });
-    return;
-  }
-
-  // Gera novo salt e hash criptográfico seguro via scrypt
-  const salt = generateSalt();
-  const passwordHash = hashPassword(newPassword, salt);
-  const now = new Date().toISOString();
-
-  // Atualiza as credenciais no SQLite
-  run(
-    `UPDATE users SET password_hash = ?, salt = ?, last_login = ? WHERE id = ?`,
-    [passwordHash, salt, now, user.id]
-  );
-
-  // Registra auditoria de segurança
-  run(
-    `INSERT INTO eventos_sistema (timestamp, tipo, mensagem, detalhe) VALUES (?, 'AUTH', 'SENHA_REDEFINIDA', ?)`,
-    [now, `Senha do usuário ${user.username} redefinida com sucesso via chave de recuperação`]
-  );
-
-  // Cria nova sessão autenticada e grava cookie
-  const token = createSession({
-    id: user.id,
-    username: user.username,
-    role: user.role
-  });
-
-  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https' || process.env.NODE_ENV === 'production';
-  res.cookie('sgh_session', token, {
-    httpOnly: true,
-    secure: isHttps,
-    sameSite: isHttps ? 'none' : 'lax',
-    path: '/',
-    maxAge: 365 * 24 * 60 * 60 * 1000
-  });
-
-  res.json({
-    sucesso: true,
-    mensagem: 'Senha redefinida com sucesso! Você já está autenticado.',
-    usuario: {
+    const token = createSession({
       id: user.id,
       username: user.username,
       role: user.role
-    },
-    token
-  });
+    });
+
+    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https' || process.env.NODE_ENV === 'production';
+    res.cookie('sgh_session', token, {
+      httpOnly: true,
+      secure: isHttps,
+      sameSite: isHttps ? 'none' : 'lax',
+      path: '/',
+      maxAge: 365 * 24 * 60 * 60 * 1000
+    });
+
+    res.json({
+      sucesso: true,
+      mensagem: 'Senha redefinida com sucesso! Você já está autenticado.',
+      usuario: {
+        id: user.id,
+        username: user.username,
+        role: user.role
+      },
+      token
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      sucesso: false,
+      erro: `Erro ao recuperar conta: ${err.message}`
+    });
+  }
 });
 
 /**
@@ -452,15 +482,11 @@ apiRouter.post('/logout', (req: Request, res: Response) => {
 
 // ==============================================================================
 // ENDPOINTS DE HARDWARE E COMUNICAÇÃO SERIAL (PÚBLICOS - FORA DO DASHBOARD)
-// Permite detecção, pareamento e testes com Arduino / ESP32 sem exigir login
 // ==============================================================================
 
-/**
- * GET /api/serial/portas & GET /api/serial/dispositivos
- */
 apiRouter.get('/serial/portas', async (_req: Request, res: Response) => {
   const dispositivos = await serialService.listAvailablePorts();
-  const status = serialService.getStatus();
+  const status = await serialService.getStatus();
   res.json({
     sucesso: true,
     portaAtual: status.portPath,
@@ -474,7 +500,7 @@ apiRouter.get('/serial/portas', async (_req: Request, res: Response) => {
 
 apiRouter.get('/serial/dispositivos', async (_req: Request, res: Response) => {
   const dispositivos = await serialService.listAvailablePorts();
-  const status = serialService.getStatus();
+  const status = await serialService.getStatus();
   res.json({
     sucesso: true,
     dispositivoAtual: status.dispositivoAtual,
@@ -486,20 +512,14 @@ apiRouter.get('/serial/dispositivos', async (_req: Request, res: Response) => {
   });
 });
 
-/**
- * GET /api/serial/status — Consulta status de conexão e leituras ao vivo
- */
-apiRouter.get('/serial/status', (_req: Request, res: Response) => {
-  const status = serialService.getStatus();
+apiRouter.get('/serial/status', async (_req: Request, res: Response) => {
+  const status = await serialService.getStatus();
   res.json({
     sucesso: true,
     dados: status
   });
 });
 
-/**
- * POST /api/serial/autodetectar — Plug & Play: varre portas USB e conecta automaticamente
- */
 apiRouter.post('/serial/autodetectar', async (_req: Request, res: Response) => {
   const result = await serialService.autoDetectAndConnect();
   res.json({
@@ -509,10 +529,7 @@ apiRouter.post('/serial/autodetectar', async (_req: Request, res: Response) => {
   });
 });
 
-/**
- * POST /api/serial/conectar — Conecta a uma porta serial e taxa baud específica
- */
-apiRouter.post('/serial/conectar', (req: Request, res: Response): void => {
+apiRouter.post('/serial/conectar', async (req: Request, res: Response): Promise<void> => {
   const { porta, baudRate } = req.body;
   if (!porta || typeof porta !== 'string') {
     res.status(400).json({ sucesso: false, erro: 'Nome da porta serial é obrigatório.' });
@@ -532,15 +549,15 @@ apiRouter.post('/serial/conectar', (req: Request, res: Response): void => {
   const baud = baudRate ? parseInt(String(baudRate), 10) : config.serialBaudrate;
   const ok = serialService.connect(porta.trim(), isNaN(baud) ? 115200 : baud);
 
-  // Persiste a porta escolhida nas configurações do SQLite
   try {
     const now = new Date().toISOString();
-    run(`UPDATE configuracoes SET valor = ?, updated_at = ? WHERE chave = 'porta_serial'`, [porta.trim(), now]);
+    const updates: Record<string, string> = { porta_serial: porta.trim() };
     if (baudRate) {
-      run(`UPDATE configuracoes SET valor = ?, updated_at = ? WHERE chave = 'taxa_transmissao'`, [String(baud), now]);
+      updates['taxa_transmissao'] = String(isNaN(baud) ? 115200 : baud);
     }
+    await updateConfigValues(updates, now);
   } catch (err) {
-    console.warn('Erro ao persistir porta serial no banco:', err);
+    console.warn('Erro ao persistir porta serial no Supabase:', err);
   }
 
   res.json({
@@ -551,9 +568,6 @@ apiRouter.post('/serial/conectar', (req: Request, res: Response): void => {
   });
 });
 
-/**
- * POST /api/serial/desconectar
- */
 apiRouter.post('/serial/desconectar', (_req: Request, res: Response) => {
   serialService.disconnect();
   res.json({
@@ -575,62 +589,68 @@ apiRouter.options('/telemetria/leitura', (_req: Request, res: Response) => {
 /**
  * POST /api/telemetria/leitura — Recebe telemetria de hardware (via Web Serial do navegador ou ESP32 HTTP/Wi-Fi)
  */
-apiRouter.post('/telemetria/leitura', (req: Request, res: Response): void => {
-  // Trata corpos enviados como JSON parsed, string bruta (text/plain) ou form
-  let bodyData: any = req.body;
-  let rawString = '';
+apiRouter.post('/telemetria/leitura', async (req: Request, res: Response): Promise<void> => {
+  try {
+    let bodyData: any = req.body;
+    let rawString = '';
 
-  if (typeof bodyData === 'string') {
-    const trimmed = bodyData.trim();
-    try {
-      bodyData = JSON.parse(trimmed);
-    } catch {
-      rawString = trimmed;
-    }
-  }
-
-  if (!rawString && typeof bodyData === 'object' && bodyData !== null) {
-    if (bodyData.linha_bruta && typeof bodyData.linha_bruta === 'string') {
-      rawString = bodyData.linha_bruta.trim();
-    } else {
-      const flow = bodyData.vazao_lmin ?? bodyData.vazao ?? bodyData.flow ?? bodyData.flow_rate ?? bodyData.q;
-      const total = bodyData.litros_totais ?? bodyData.litros ?? bodyData.total ?? bodyData.total_liters ?? bodyData.volume;
-      const status = bodyData.status || 'normal';
-      const dev = bodyData.dispositivo || bodyData.device || 'esp32';
-
-      if (flow !== undefined && total !== undefined) {
-        rawString = JSON.stringify({
-          vazao_lmin: typeof flow === 'string' ? parseFloat(flow.replace(',', '.')) : Number(flow),
-          litros_totais: typeof total === 'string' ? parseFloat(total.replace(',', '.')) : Number(total),
-          status,
-          dispositivo: dev
-        });
+    if (typeof bodyData === 'string') {
+      const trimmed = bodyData.trim();
+      try {
+        bodyData = JSON.parse(trimmed);
+      } catch {
+        rawString = trimmed;
       }
     }
-  }
 
-  if (!rawString) {
-    res.status(400).json({
-      sucesso: false,
-      erro: 'Dados de telemetria inválidos. Envie JSON { vazao_lmin, litros_totais } ou string bruta serial.'
-    });
-    return;
-  }
+    if (!rawString && typeof bodyData === 'object' && bodyData !== null) {
+      if (bodyData.linha_bruta && typeof bodyData.linha_bruta === 'string') {
+        rawString = bodyData.linha_bruta.trim();
+      } else {
+        const flow = bodyData.vazao_lmin ?? bodyData.vazao ?? bodyData.flow ?? bodyData.flow_rate ?? bodyData.q;
+        const total = bodyData.litros_totais ?? bodyData.litros ?? bodyData.total ?? bodyData.total_liters ?? bodyData.volume;
+        const status = bodyData.status || 'normal';
+        const dev = bodyData.dispositivo || bodyData.device || 'esp32';
 
-  const ok = serialService.handleIncomingLine(rawString);
-  const statusInfo = serialService.getStatus();
-
-  res.json({
-    sucesso: ok,
-    mensagem: ok ? 'Telemetria gravada com sucesso.' : 'Formato de telemetria processado.',
-    dados: {
-      vazao_lmin: statusInfo.lastFlowLmin,
-      litros_totais: statusInfo.lastTotalLiters,
-      custo_acumulado: statusInfo.totalCostEstimated,
-      ultima_leitura: statusInfo.lastReadingTime,
-      conectado: true
+        if (flow !== undefined && total !== undefined) {
+          rawString = JSON.stringify({
+            vazao_lmin: typeof flow === 'string' ? parseFloat(flow.replace(',', '.')) : Number(flow),
+            litros_totais: typeof total === 'string' ? parseFloat(total.replace(',', '.')) : Number(total),
+            status,
+            dispositivo: dev
+          });
+        }
+      }
     }
-  });
+
+    if (!rawString) {
+      res.status(400).json({
+        sucesso: false,
+        erro: 'Dados de telemetria inválidos. Envie JSON { vazao_lmin, litros_totais } ou string bruta serial.'
+      });
+      return;
+    }
+
+    const ok = await serialService.handleIncomingLine(rawString);
+    const statusInfo = await serialService.getStatus();
+
+    res.json({
+      sucesso: ok,
+      mensagem: ok ? 'Telemetria gravada com sucesso.' : 'Formato de telemetria processado.',
+      dados: {
+        vazao_lmin: statusInfo.lastFlowLmin,
+        litros_totais: statusInfo.lastTotalLiters,
+        custo_acumulado: statusInfo.totalCostEstimated,
+        ultima_leitura: statusInfo.lastReadingTime,
+        conectado: true
+      }
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      sucesso: false,
+      erro: `Erro ao gravar telemetria: ${err.message}`
+    });
+  }
 });
 
 // ==============================================================================
@@ -641,311 +661,307 @@ apiRouter.use(requireAuth);
 /**
  * GET /api/status — Retorna os dados em tempo real da vazão, consumo, custo e conexão
  */
-apiRouter.get('/status', (req: Request, res: Response) => {
-  const serialStatus = serialService.getStatus();
-  const tariffM3 = Number(queryOne(`SELECT valor FROM configuracoes WHERE chave = 'tarifa_m3'`)?.valor || 4.50);
+apiRouter.get('/status', async (req: Request, res: Response) => {
+  try {
+    const [serialStatus, tariffVal, activeAlertsCount, todayLiters] = await Promise.all([
+      serialService.getStatus(),
+      getConfigValue('tarifa_m3'),
+      getActiveAlertsCount(),
+      getTodayLitersSum(new Date().toISOString().slice(0, 10))
+    ]);
 
-  const currentFlow = serialStatus.lastFlowLmin;
-  const totalLiters = serialStatus.lastTotalLiters;
-  const totalCost = serialStatus.totalCostEstimated;
-  const lastReadingTime = serialStatus.lastReadingTime;
-  const connectionState = serialStatus.connected ? 'conectado' : 'desconectado';
-  const sensorHealth = leakDetector.checkSensorHealth(serialStatus.connected);
+    const tariffM3 = Number(tariffVal || 4.50);
+    const currentFlow = serialStatus.lastFlowLmin;
+    const totalLiters = serialStatus.lastTotalLiters;
+    const totalCost = serialStatus.totalCostEstimated;
+    const lastReadingTime = serialStatus.lastReadingTime;
+    const connectionState = serialStatus.connected ? 'conectado' : 'desconectado';
+    const sensorHealth = leakDetector.checkSensorHealth(serialStatus.connected);
 
-  // Verifica se há alertas ativos
-  const activeAlertsCount = queryOne<{ count: number }>(
-    `SELECT COUNT(*) as count FROM alertas WHERE status = 'ativo'`
-  )?.count || 0;
+    const todayM3 = litersToCubicMeters(todayLiters);
+    const todayCost = calculateCost(todayM3, tariffM3);
 
-  // Consumo do dia atual
-  const todayIsoPrefix = new Date().toISOString().slice(0, 10);
-  const todayLiters = queryOne<{ soma: number }>(
-    `SELECT SUM(litros_incrementais) as soma FROM leituras WHERE timestamp LIKE ?`,
-    [`${todayIsoPrefix}%`]
-  )?.soma || 0;
-
-  const todayM3 = litersToCubicMeters(todayLiters);
-  const todayCost = calculateCost(todayM3, tariffM3);
-
-  // Status visual consolidado
-  let statusBadge = 'Normal';
-  if (sensorHealth === 'desconectado') {
-    statusBadge = 'Sensor desconectado';
-  } else if (activeAlertsCount > 0) {
-    statusBadge = 'Atenção';
-  } else if (currentFlow > 25) {
-    statusBadge = 'Fluxo Elevado';
-  }
-
-  // Identificação amigável do dispositivo conectado
-  const dispositivoNome = serialStatus.dispositivoAtual?.nomeAmigavel || (serialStatus.tipoDetectado === 'arduino' ? 'Arduino Uno / Nano' : (serialStatus.tipoDetectado === 'esp32' ? 'ESP32 DevKit' : (serialStatus.connected ? `Dispositivo USB (${serialStatus.portPath})` : 'Microcontrolador Desconectado')));
-
-  const dispositivoTipo = serialStatus.tipoDetectado !== 'nenhum' ? serialStatus.tipoDetectado : (serialStatus.dispositivoAtual?.tipo || 'generico');
-
-  const dispositivoIcone = serialStatus.dispositivoAtual?.icone || (serialStatus.tipoDetectado === 'arduino' ? 'arduino' : (serialStatus.tipoDetectado === 'esp32' ? 'esp32' : 'usb'));
-
-  res.json({
-    sucesso: true,
-    dados: {
-      vazao_lmin: currentFlow,
-      consumo_total_litros: totalLiters,
-      consumo_total_m3: litersToCubicMeters(totalLiters),
-      custo_total_reais: totalCost,
-      consumo_hoje_litros: Number(todayLiters.toFixed(2)),
-      consumo_hoje_m3: todayM3,
-      custo_hoje_reais: todayCost,
-      tarifa_aplicada_m3: tariffM3,
-      conexao_serial: connectionState,
-      porta_ativa: serialStatus.portPath,
-      ultima_leitura: lastReadingTime,
-      sensor_saude: sensorHealth,
-      status_badge: statusBadge,
-      alertas_ativos_count: activeAlertsCount,
-      usuario_conectado: req.user?.username,
-      dispositivo_nome: dispositivoNome,
-      dispositivo_tipo: dispositivoTipo,
-      dispositivo_icone: dispositivoIcone,
-      dispositivo_conectado: serialStatus.connected,
-      taxa_transmissao: serialStatus.baudRate,
-      dispositivos_detectados_count: serialStatus.dispositivosDisponiveis?.length || 0
+    let statusBadge = 'Normal';
+    if (sensorHealth === 'desconectado') {
+      statusBadge = 'Sensor desconectado';
+    } else if (activeAlertsCount > 0) {
+      statusBadge = 'Atenção';
+    } else if (currentFlow > 25) {
+      statusBadge = 'Fluxo Elevado';
     }
-  });
+
+    const dispositivoNome = serialStatus.dispositivoAtual?.nomeAmigavel || (serialStatus.tipoDetectado === 'arduino' ? 'Arduino Uno / Nano' : (serialStatus.tipoDetectado === 'esp32' ? 'ESP32 DevKit' : (serialStatus.connected ? `Dispositivo USB (${serialStatus.portPath})` : 'Microcontrolador Desconectado')));
+    const dispositivoTipo = serialStatus.tipoDetectado !== 'nenhum' ? serialStatus.tipoDetectado : (serialStatus.dispositivoAtual?.tipo || 'generico');
+    const dispositivoIcone = serialStatus.dispositivoAtual?.icone || (serialStatus.tipoDetectado === 'arduino' ? 'arduino' : (serialStatus.tipoDetectado === 'esp32' ? 'esp32' : 'usb'));
+
+    res.json({
+      sucesso: true,
+      dados: {
+        vazao_lmin: currentFlow,
+        consumo_total_litros: totalLiters,
+        consumo_total_m3: litersToCubicMeters(totalLiters),
+        custo_total_reais: totalCost,
+        consumo_hoje_litros: Number(todayLiters.toFixed(2)),
+        consumo_hoje_m3: todayM3,
+        custo_hoje_reais: todayCost,
+        tarifa_aplicada_m3: tariffM3,
+        conexao_serial: connectionState,
+        porta_ativa: serialStatus.portPath,
+        ultima_leitura: lastReadingTime,
+        sensor_saude: sensorHealth,
+        status_badge: statusBadge,
+        alertas_ativos_count: activeAlertsCount,
+        usuario_conectado: req.user?.username,
+        dispositivo_nome: dispositivoNome,
+        dispositivo_tipo: dispositivoTipo,
+        dispositivo_icone: dispositivoIcone,
+        dispositivo_conectado: serialStatus.connected,
+        taxa_transmissao: serialStatus.baudRate,
+        dispositivos_detectados_count: serialStatus.dispositivosDisponiveis?.length || 0
+      }
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      sucesso: false,
+      erro: `Erro ao consultar status: ${err.message}`
+    });
+  }
 });
 
 /**
  * GET /api/historico — Consulta leituras históricas com filtros e paginação
  */
-apiRouter.get('/historico', (req: Request, res: Response) => {
-  const page = Math.max(1, parseInt(req.query.page as string || '1', 10));
-  const limit = Math.min(100, Math.max(5, parseInt(req.query.limit as string || '20', 10)));
-  const offset = (page - 1) * limit;
-  const periodo = (req.query.periodo as string) || 'hoje'; // hoje, 7dias, todos
+apiRouter.get('/historico', async (req: Request, res: Response) => {
+  try {
+    const page = Math.max(1, parseInt(req.query.page as string || '1', 10));
+    const limit = Math.min(100, Math.max(5, parseInt(req.query.limit as string || '20', 10)));
+    const periodo = (req.query.periodo as string) || 'hoje';
 
-  let whereClause = '';
-  const params: any[] = [];
+    const { itens: rows, totalRegistros: totalRows } = await getLeiturasPaginated({
+      page,
+      limit,
+      periodo
+    });
 
-  if (periodo === 'hoje') {
-    const today = new Date().toISOString().slice(0, 10);
-    whereClause = 'WHERE timestamp LIKE ?';
-    params.push(`${today}%`);
-  } else if (periodo === '7dias') {
-    whereClause = "WHERE datetime(timestamp) >= datetime('now', '-7 days')";
-  }
+    const itens = rows.map(r => ({
+      id: r.id,
+      timestamp: r.timestamp,
+      vazao_lmin: r.vazao_lmin,
+      litros_incrementais: Number(Number(r.litros_incrementais).toFixed(3)),
+      m3_incrementais: litersToCubicMeters(Number(r.litros_incrementais)),
+      litros_acumulados: Number(Number(r.litros_acumulados).toFixed(2)),
+      m3_acumulados: litersToCubicMeters(Number(r.litros_acumulados)),
+      custo_estimado: Number(Number(r.custo_acumulado).toFixed(2)),
+      status: r.status,
+      origem: r.origem
+    }));
 
-  const countQuery = `SELECT COUNT(*) as total FROM leituras ${whereClause}`;
-  const totalRows = queryOne<{ total: number }>(countQuery, params)?.total || 0;
-
-  const dataQuery = `
-    SELECT id, timestamp, vazao_lmin, litros_incrementais, litros_acumulados,
-           custo_incremental, custo_acumulado, status, origem
-    FROM leituras
-    ${whereClause}
-    ORDER BY id DESC
-    LIMIT ? OFFSET ?
-  `;
-
-  const rows = queryAll(dataQuery, [...params, limit, offset]);
-
-  // Formata os dados para exibição na tabela do frontend
-  const itens = rows.map(r => ({
-    id: r.id,
-    timestamp: r.timestamp,
-    vazao_lmin: r.vazao_lmin,
-    litros_incrementais: Number(r.litros_incrementais.toFixed(3)),
-    m3_incrementais: litersToCubicMeters(r.litros_incrementais),
-    litros_acumulados: Number(r.litros_acumulados.toFixed(2)),
-    m3_acumulados: litersToCubicMeters(r.litros_acumulados),
-    custo_estimado: Number(r.custo_acumulado.toFixed(2)),
-    status: r.status,
-    origem: r.origem
-  }));
-
-  res.json({
-    sucesso: true,
-    dados: {
-      itens,
-      paginacao: {
-        paginaAtual: page,
-        totalPaginas: Math.ceil(totalRows / limit) || 1,
-        totalRegistros: totalRows,
-        limitePorPagina: limit
+    res.json({
+      sucesso: true,
+      dados: {
+        itens,
+        paginacao: {
+          paginaAtual: page,
+          totalPaginas: Math.ceil(totalRows / limit) || 1,
+          totalRegistros: totalRows,
+          limitePorPagina: limit
+        }
       }
-    }
-  });
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      sucesso: false,
+      erro: `Erro ao consultar histórico: ${err.message}`
+    });
+  }
 });
 
 /**
  * GET /api/alertas — Consulta alertas ativos e histórico de incidentes
  */
-apiRouter.get('/alertas', (_req: Request, res: Response) => {
-  const alertasAtivos = queryAll(
-    `SELECT id, timestamp, tipo, severidade, descricao, status, valor_detectado
-     FROM alertas
-     WHERE status = 'ativo'
-     ORDER BY id DESC`
-  );
+apiRouter.get('/alertas', async (_req: Request, res: Response) => {
+  try {
+    const [alertasAtivos, historicoAlertas] = await Promise.all([
+      getActiveAlerts(),
+      getAlertHistory(50)
+    ]);
 
-  const historicoAlertas = queryAll(
-    `SELECT id, timestamp, tipo, severidade, descricao, status, valor_detectado, resolvido_em
-     FROM alertas
-     WHERE status != 'ativo'
-     ORDER BY id DESC
-     LIMIT 50`
-  );
-
-  res.json({
-    sucesso: true,
-    dados: {
-      ativos: alertasAtivos,
-      historico: historicoAlertas
-    }
-  });
+    res.json({
+      sucesso: true,
+      dados: {
+        ativos: alertasAtivos,
+        historico: historicoAlertas
+      }
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      sucesso: false,
+      erro: `Erro ao consultar alertas: ${err.message}`
+    });
+  }
 });
 
 /**
  * POST /api/alertas/:id/reconhecer — Atualiza o estado de um alerta (reconhecer ou resolver)
  */
-apiRouter.post('/alertas/:id/reconhecer', (req: Request, res: Response): void => {
-  const id = parseInt(req.params.id, 10);
-  const { acao } = req.body; // 'reconhecido' ou 'resolvido'
+apiRouter.post('/alertas/:id/reconhecer', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    const { acao } = req.body;
 
-  if (isNaN(id)) {
-    res.status(400).json({ sucesso: false, erro: 'ID inválido' });
-    return;
+    if (isNaN(id)) {
+      res.status(400).json({ sucesso: false, erro: 'ID inválido' });
+      return;
+    }
+
+    const novoStatus = acao === 'resolvido' ? 'resolvido' : 'reconhecido';
+    const nowIso = new Date().toISOString();
+
+    await updateAlertStatus(id, novoStatus, novoStatus === 'resolvido' ? nowIso : null);
+
+    res.json({
+      sucesso: true,
+      mensagem: `Alerta marcado como ${novoStatus}.`
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      sucesso: false,
+      erro: `Erro ao atualizar alerta: ${err.message}`
+    });
   }
-
-  const novoStatus = acao === 'resolvido' ? 'resolvido' : 'reconhecido';
-  const nowIso = new Date().toISOString();
-
-  run(
-    `UPDATE alertas SET status = ?, resolvido_em = ? WHERE id = ?`,
-    [novoStatus, novoStatus === 'resolvido' ? nowIso : null, id]
-  );
-
-  res.json({
-    sucesso: true,
-    mensagem: `Alerta marcado como ${novoStatus}.`
-  });
 });
 
 /**
  * POST /api/alertas/limpar-todos — Resolve ou limpa todos os alertas
  */
-apiRouter.post('/alertas/limpar-todos', (req: Request, res: Response): void => {
-  const { excluir } = req.body || {};
-  const nowIso = new Date().toISOString();
+apiRouter.post('/alertas/limpar-todos', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { excluir } = req.body || {};
+    const nowIso = new Date().toISOString();
 
-  if (excluir) {
-    run(`DELETE FROM alertas`);
-  } else {
-    run(`UPDATE alertas SET status = 'resolvido', resolvido_em = ? WHERE status = 'ativo'`, [nowIso]);
+    if (excluir) {
+      await deleteAllAlerts();
+    } else {
+      await resolveAllActiveAlerts(nowIso);
+    }
+
+    res.json({
+      sucesso: true,
+      mensagem: excluir
+        ? 'Todos os alertas foram excluídos do histórico.'
+        : 'Todos os alertas ativos foram marcados como resolvidos.'
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      sucesso: false,
+      erro: `Erro ao limpar alertas: ${err.message}`
+    });
   }
-
-  res.json({
-    sucesso: true,
-    mensagem: excluir
-      ? 'Todos os alertas foram excluídos do histórico.'
-      : 'Todos os alertas ativos foram marcados como resolvidos.'
-  });
 });
 
 /**
  * GET /api/configuracoes — Consulta parâmetros do sistema
  */
-apiRouter.get('/configuracoes', (_req: Request, res: Response) => {
-  const rows = queryAll<{ chave: string; valor: string; descricao: string }>(
-    `SELECT chave, valor, descricao FROM configuracoes`
-  );
+apiRouter.get('/configuracoes', async (_req: Request, res: Response) => {
+  try {
+    const rows = await getAllConfigs();
+    const configs: Record<string, any> = {};
+    for (const row of rows) {
+      configs[row.chave] = row.valor;
+    }
 
-  const configs: Record<string, any> = {};
-  for (const row of rows) {
-    configs[row.chave] = row.valor;
+    res.json({
+      sucesso: true,
+      dados: configs
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      sucesso: false,
+      erro: `Erro ao consultar configurações: ${err.message}`
+    });
   }
-
-  res.json({
-    sucesso: true,
-    dados: configs
-  });
 });
 
 /**
  * PUT /api/configuracoes — Atualiza tarifa, calibração e limites operacionais
  */
-apiRouter.put('/configuracoes', (req: Request, res: Response): void => {
-  const {
-    tarifa_m3,
-    tipo_cobranca,
-    fator_calibracao,
-    vazao_maxima_lmin,
-    tempo_fluxo_continuo_min,
-    horario_inativo_inicio,
-    horario_inativo_fim,
-    intervalo_leitura_ms,
-    porta_serial
-  } = req.body;
-
-  // Validação de entrada
-  if (tarifa_m3 !== undefined && (isNaN(Number(tarifa_m3)) || Number(tarifa_m3) < 0)) {
-    res.status(400).json({ sucesso: false, erro: 'Tarifa em R$/m³ deve ser um número não-negativo.' });
-    return;
-  }
-
-  if (fator_calibracao !== undefined && (isNaN(Number(fator_calibracao)) || Number(fator_calibracao) <= 0)) {
-    res.status(400).json({ sucesso: false, erro: 'Fator de calibração deve ser maior que zero.' });
-    return;
-  }
-
-  if (vazao_maxima_lmin !== undefined && (isNaN(Number(vazao_maxima_lmin)) || Number(vazao_maxima_lmin) <= 0)) {
-    res.status(400).json({ sucesso: false, erro: 'Vazão máxima deve ser maior que zero.' });
-    return;
-  }
-
-  const updates: Record<string, string> = {};
-  if (tarifa_m3 !== undefined) {
-    updates['tarifa_m3'] = String(Number(tarifa_m3));
-    updates['tarifa_litro'] = (Number(tarifa_m3) / 1000).toFixed(5);
-  }
-  if (tipo_cobranca !== undefined) updates['tipo_cobranca'] = String(tipo_cobranca);
-  if (fator_calibracao !== undefined) updates['fator_calibracao'] = String(Number(fator_calibracao));
-  if (vazao_maxima_lmin !== undefined) updates['vazao_maxima_lmin'] = String(Number(vazao_maxima_lmin));
-  if (tempo_fluxo_continuo_min !== undefined) updates['tempo_fluxo_continuo_min'] = String(Math.max(1, Number(tempo_fluxo_continuo_min)));
-  if (horario_inativo_inicio !== undefined) updates['horario_inativo_inicio'] = String(horario_inativo_inicio);
-  if (horario_inativo_fim !== undefined) updates['horario_inativo_fim'] = String(horario_inativo_fim);
-  if (intervalo_leitura_ms !== undefined) updates['intervalo_leitura_ms'] = String(Math.max(500, Number(intervalo_leitura_ms)));
-  if (porta_serial !== undefined) updates['porta_serial'] = String(porta_serial).trim();
-
-  const now = new Date().toISOString();
-  for (const [chave, valor] of Object.entries(updates)) {
-    run(
-      `UPDATE configuracoes SET valor = ?, updated_at = ? WHERE chave = ?`,
-      [valor, now, chave]
-    );
-  }
-
-  run(
-    `INSERT INTO eventos_sistema (timestamp, tipo, mensagem, detalhe) VALUES (?, 'CONFIG', 'PARAMETROS_ATUALIZADOS', ?)`,
-    [now, `Configurações atualizadas pelo usuário ${req.user?.username}`]
-  );
-
-  res.json({
-    sucesso: true,
-    mensagem: 'Configurações atualizadas com sucesso.',
-    dados: updates
-  });
-});
-
-
-
-/**
- * POST /api/backup — Gera cópia de segurança do banco de dados SQLite
- */
-apiRouter.post('/backup', (_req: Request, res: Response) => {
+apiRouter.put('/configuracoes', async (req: Request, res: Response): Promise<void> => {
   try {
-    const backupPath = createBackup();
+    const {
+      tarifa_m3,
+      tipo_cobranca,
+      fator_calibracao,
+      vazao_maxima_lmin,
+      tempo_fluxo_continuo_min,
+      horario_inativo_inicio,
+      horario_inativo_fim,
+      intervalo_leitura_ms,
+      porta_serial
+    } = req.body;
+
+    if (tarifa_m3 !== undefined && (isNaN(Number(tarifa_m3)) || Number(tarifa_m3) < 0)) {
+      res.status(400).json({ sucesso: false, erro: 'Tarifa em R$/m³ deve ser um número não-negativo.' });
+      return;
+    }
+
+    if (fator_calibracao !== undefined && (isNaN(Number(fator_calibracao)) || Number(fator_calibracao) <= 0)) {
+      res.status(400).json({ sucesso: false, erro: 'Fator de calibração deve ser maior que zero.' });
+      return;
+    }
+
+    if (vazao_maxima_lmin !== undefined && (isNaN(Number(vazao_maxima_lmin)) || Number(vazao_maxima_lmin) <= 0)) {
+      res.status(400).json({ sucesso: false, erro: 'Vazão máxima deve ser maior que zero.' });
+      return;
+    }
+
+    const updates: Record<string, string> = {};
+    if (tarifa_m3 !== undefined) {
+      updates['tarifa_m3'] = String(Number(tarifa_m3));
+      updates['tarifa_litro'] = (Number(tarifa_m3) / 1000).toFixed(5);
+    }
+    if (tipo_cobranca !== undefined) updates['tipo_cobranca'] = String(tipo_cobranca);
+    if (fator_calibracao !== undefined) updates['fator_calibracao'] = String(Number(fator_calibracao));
+    if (vazao_maxima_lmin !== undefined) updates['vazao_maxima_lmin'] = String(Number(vazao_maxima_lmin));
+    if (tempo_fluxo_continuo_min !== undefined) updates['tempo_fluxo_continuo_min'] = String(Math.max(1, Number(tempo_fluxo_continuo_min)));
+    if (horario_inativo_inicio !== undefined) updates['horario_inativo_inicio'] = String(horario_inativo_inicio);
+    if (horario_inativo_fim !== undefined) updates['horario_inativo_fim'] = String(horario_inativo_fim);
+    if (intervalo_leitura_ms !== undefined) updates['intervalo_leitura_ms'] = String(Math.max(500, Number(intervalo_leitura_ms)));
+    if (porta_serial !== undefined) updates['porta_serial'] = String(porta_serial).trim();
+
+    const now = new Date().toISOString();
+    await updateConfigValues(updates, now);
+
+    await insertSystemEvent({
+      timestamp: now,
+      tipo: 'CONFIG',
+      mensagem: 'PARAMETROS_ATUALIZADOS',
+      detalhe: `Configurações atualizadas pelo usuário ${req.user?.username}`
+    });
+
     res.json({
       sucesso: true,
-      mensagem: 'Backup gerado com sucesso.',
-      caminho: backupPath
+      mensagem: 'Configurações atualizadas com sucesso.',
+      dados: updates
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      sucesso: false,
+      erro: `Erro ao atualizar configurações: ${err.message}`
+    });
+  }
+});
+
+/**
+ * POST /api/backup — Exporta snapshot lógico dos dados no Supabase (sem gravar em disco ou /tmp)
+ */
+apiRouter.post('/backup', async (_req: Request, res: Response) => {
+  try {
+    const snapshot = await createBackup();
+    res.json({
+      sucesso: true,
+      mensagem: 'Backup dos dados no Supabase gerado com sucesso.',
+      caminho: snapshot.nomeArquivo,
+      snapshot
     });
   } catch (err: any) {
     res.status(500).json({

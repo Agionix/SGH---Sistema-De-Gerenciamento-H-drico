@@ -1,5 +1,4 @@
 import dotenv from 'dotenv';
-import path from 'path';
 
 // Carrega variáveis do arquivo .env
 dotenv.config();
@@ -13,7 +12,8 @@ export interface AppConfig {
   serialPort: string;
   serialBaudrate: number;
   serialAutoConnect: boolean;
-  dbPath: string;
+  supabaseUrl: string;
+  supabaseSecretKey: string;
   defaultTariffM3: number;
   defaultCalibrationFactor: number;
   defaultMaxFlowLmin: number;
@@ -31,11 +31,8 @@ export const config: AppConfig = {
   serialPort: process.env.SERIAL_PORT || 'COM3',
   serialBaudrate: parseInt(process.env.SERIAL_BAUDRATE || '115200', 10),
   serialAutoConnect: process.env.SERIAL_AUTO_CONNECT !== 'false',
-  dbPath: process.env.DB_PATH || (
-    process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.LAMBDA_TASK_ROOT
-      ? path.join('/tmp', 'sgh.sqlite3')
-      : path.resolve(process.cwd(), 'data', 'sgh.sqlite3')
-  ),
+  supabaseUrl: process.env.SUPABASE_URL || '',
+  supabaseSecretKey: process.env.SUPABASE_SECRET_KEY || '',
   defaultTariffM3: parseFloat(process.env.DEFAULT_TARIFF_M3 || '4.50'),
   defaultCalibrationFactor: parseFloat(process.env.DEFAULT_CALIBRATION_FACTOR || '7.5'),
   defaultMaxFlowLmin: parseFloat(process.env.DEFAULT_MAX_FLOW_LMIN || '30.0'),

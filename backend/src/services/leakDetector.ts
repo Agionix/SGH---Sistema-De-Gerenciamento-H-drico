@@ -1,4 +1,9 @@
-import { queryOne, run } from '../database/db.js';
+import {
+  getConfigValue,
+  findRecentActiveAlert,
+  insertAlert,
+  insertSystemEvent
+} from '../database/db.js';
 
 export interface AlertNotification {
   tipo: string;
@@ -17,16 +22,26 @@ export class LeakDetectorService {
   /**
    * Avalia a leitura recebida e identifica anomalias ou vazamentos
    */
-  public evaluateReading(vazaoLmin: number, timestampIso: string = new Date().toISOString()): AlertNotification[] {
+  public async evaluateReading(
+    vazaoLmin: number,
+    timestampIso: string = new Date().toISOString()
+  ): Promise<AlertNotification[]> {
     const alertsToTrigger: AlertNotification[] = [];
     const nowMs = Date.now();
     const currentDate = new Date(timestampIso);
 
-    // Carrega regras configuradas no banco
-    const cfgMaxVazao = Number(queryOne(`SELECT valor FROM configuracoes WHERE chave = 'vazao_maxima_lmin'`)?.valor || 30.0);
-    const cfgLimiteMin = Number(queryOne(`SELECT valor FROM configuracoes WHERE chave = 'tempo_fluxo_continuo_min'`)?.valor || 45);
-    const cfgHoraIni = queryOne(`SELECT valor FROM configuracoes WHERE chave = 'horario_inativo_inicio'`)?.valor || '01:00';
-    const cfgHoraFim = queryOne(`SELECT valor FROM configuracoes WHERE chave = 'horario_inativo_fim'`)?.valor || '05:00';
+    // Carrega regras configuradas no banco Supabase
+    const [rawMaxVazao, rawLimiteMin, rawHoraIni, rawHoraFim] = await Promise.all([
+      getConfigValue('vazao_maxima_lmin'),
+      getConfigValue('tempo_fluxo_continuo_min'),
+      getConfigValue('horario_inativo_inicio'),
+      getConfigValue('horario_inativo_fim')
+    ]);
+
+    const cfgMaxVazao = Number(rawMaxVazao || 30.0);
+    const cfgLimiteMin = Number(rawLimiteMin || 45);
+    const cfgHoraIni = rawHoraIni || '01:00';
+    const cfgHoraFim = rawHoraFim || '05:00';
 
     // 1. REGRA: Vazão excessiva / Ruptura de tubulação
     if (vazaoLmin > cfgMaxVazao) {
@@ -95,7 +110,6 @@ export class LeakDetectorService {
     }
 
     // 4. REGRA: Queda brusca atípica após pico (golpe de aríete / anomalia de pressão)
-    // Se a vazão caiu de > 20 L/min para 0 em menos de 1 segundo sem transição suave
     if (this.lastFlowRate > 22.0 && vazaoLmin === 0.0) {
       alertsToTrigger.push({
         tipo: 'QUEDA_BRUSCA_FLUXO',
@@ -108,9 +122,9 @@ export class LeakDetectorService {
     this.lastFlowRate = vazaoLmin;
     this.lastReadingTimestampMs = nowMs;
 
-    // Registra os alertas encontrados no banco de dados
+    // Registra os alertas encontrados no banco de dados Supabase
     for (const alert of alertsToTrigger) {
-      this.recordAlertInDatabase(alert);
+      await this.recordAlertInDatabase(alert);
     }
 
     return alertsToTrigger;
@@ -119,29 +133,28 @@ export class LeakDetectorService {
   /**
    * Grava alerta no banco evitando duplicações idênticas recentes
    */
-  private recordAlertInDatabase(alert: AlertNotification) {
+  private async recordAlertInDatabase(alert: AlertNotification): Promise<void> {
     const nowIso = new Date().toISOString();
     const fiveMinAgoIso = new Date(Date.now() - 5 * 60 * 1000).toISOString();
 
-    // Verifica se já existe um alerta ativo do mesmo tipo gerado nos últimos 5 minutos
-    const recent = queryOne(
-      `SELECT id FROM alertas 
-       WHERE tipo = ? AND status = 'ativo' AND timestamp >= ?`,
-      [alert.tipo, fiveMinAgoIso]
-    );
+    const recent = await findRecentActiveAlert(alert.tipo, fiveMinAgoIso);
 
     if (!recent) {
-      run(
-        `INSERT INTO alertas (timestamp, tipo, severidade, descricao, status, valor_detectado)
-         VALUES (?, ?, ?, ?, 'ativo', ?)`,
-        [nowIso, alert.tipo, alert.severidade, alert.descricao, alert.valor_detectado]
-      );
+      await insertAlert({
+        timestamp: nowIso,
+        tipo: alert.tipo,
+        severidade: alert.severidade,
+        descricao: alert.descricao,
+        status: 'ativo',
+        valor_detectado: alert.valor_detectado
+      });
 
-      run(
-        `INSERT INTO eventos_sistema (timestamp, tipo, mensagem, detalhe)
-         VALUES (?, 'ALERTA', ?, ?)`,
-        [nowIso, `[${alert.severidade.toUpperCase()}] ${alert.tipo}`, alert.descricao]
-      );
+      await insertSystemEvent({
+        timestamp: nowIso,
+        tipo: 'ALERTA',
+        mensagem: `[${alert.severidade.toUpperCase()}] ${alert.tipo}`,
+        detalhe: alert.descricao
+      });
     }
   }
 

@@ -1,10 +1,10 @@
-import express from 'express';
+import express, { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { config } from './backend/src/config/index.js';
-import { initDatabase, persistDatabase } from './backend/src/database/db.js';
+import { initDatabase } from './backend/src/database/db.js';
 import { apiRouter } from './backend/src/routes/api.js';
 import { serialService } from './backend/src/services/serialService.js';
 
@@ -14,10 +14,16 @@ async function bootstrap() {
   // Permite que o Express identifique HTTPS e cabeçalhos de proxy reverso (Cloud Run / Nginx)
   app.set('trust proxy', 1);
 
-  // Inicializa o banco de dados SQLite e tabelas essenciais
-  console.log('[SGH] Inicializando banco de dados SQLite...');
-  await initDatabase();
-  console.log('[SGH] Banco de dados SQLite pronto para persistência offline.');
+  // Inicializa a conexão com o banco de dados Supabase (PostgreSQL) e seeding idempotente
+  console.log('[SGH] Conectando ao banco de dados Supabase (PostgreSQL)...');
+  let dbReady = false;
+  try {
+    await initDatabase();
+    dbReady = true;
+    console.log('[SGH] Banco de dados Supabase (PostgreSQL) pronto.');
+  } catch (err: any) {
+    console.warn(`[SGH] Aviso ao inicializar Supabase na partida: ${err.message}`);
+  }
 
   // Middlewares essenciais
   app.use(cors({ origin: true, credentials: true }));
@@ -25,6 +31,24 @@ async function bootstrap() {
   app.use(express.text({ type: ['text/*', 'application/text'] }));
   app.use(express.urlencoded({ extended: true }));
   app.use(cookieParser());
+
+  // Garante inicialização do Supabase antes de processar rotas /api
+  app.use('/api', async (_req: Request, res: Response, next: NextFunction) => {
+    if (dbReady) {
+      next();
+      return;
+    }
+    try {
+      await initDatabase();
+      dbReady = true;
+      next();
+    } catch (err: any) {
+      res.status(500).json({
+        sucesso: false,
+        erro: `Erro na base de dados Supabase: ${err.message}`
+      });
+    }
+  });
 
   // Rota de API REST
   app.use('/api', apiRouter);
@@ -69,9 +93,8 @@ async function bootstrap() {
 
   // Encerramento limpo e seguro
   const shutdown = () => {
-    console.log('\n[SGH] Encerrando servidor e salvando dados...');
+    console.log('\n[SGH] Encerrando servidor...');
     serialService.disconnect();
-    persistDatabase();
     process.exit(0);
   };
 
@@ -81,7 +104,7 @@ async function bootstrap() {
   app.listen(config.port, '0.0.0.0', () => {
     console.log('================================================================');
     console.log(' SGH — SISTEMA DE GERENCIAMENTO HIDRÁULICO');
-    console.log(' 100% OFFLINE — MONITORAMENTO INDUSTRIAL E RESIDENCIAL');
+    console.log(' SUPABASE POSTGRESQL — MONITORAMENTO INDUSTRIAL E RESIDENCIAL');
     console.log(` Servidor em execução: http://localhost:${config.port}`);
     console.log(` Acesso direto ao Login: http://localhost:${config.port}/login.html`);
     console.log(` Acesso ao Dashboard: http://localhost:${config.port}/dashboard.html`);

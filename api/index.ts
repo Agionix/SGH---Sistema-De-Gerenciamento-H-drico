@@ -16,12 +16,12 @@ app.use(express.text({ type: ['text/*', 'application/text'] }));
 app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());
 
-// Inicialização segura e resiliente do SQLite na inicialização serverless
+// Inicialização segura e resiliente do Supabase (PostgreSQL) no ambiente serverless
 let dbInitPromise: Promise<any> | null = null;
 function getDatabase() {
   if (!dbInitPromise) {
     dbInitPromise = initDatabase().catch((err) => {
-      console.error('[VERCEL-API] Falha ao inicializar SQLite:', err);
+      console.error('[VERCEL-API] Falha ao inicializar Supabase:', err);
       dbInitPromise = null;
       throw err;
     });
@@ -29,7 +29,7 @@ function getDatabase() {
   return dbInitPromise;
 }
 
-// Assegura que o banco está pronto antes de processar qualquer requisição
+// Assegura que a conexão com o Supabase e o seeding inicial estão prontos antes de processar requisições
 app.use(async (_req: Request, _res: Response, next: NextFunction) => {
   try {
     await getDatabase();
@@ -37,7 +37,7 @@ app.use(async (_req: Request, _res: Response, next: NextFunction) => {
   } catch (err: any) {
     _res.status(500).json({
       sucesso: false,
-      erro: `Erro na base de dados SQLite: ${err.message}`
+      erro: `Erro na base de dados Supabase: ${err.message}`
     });
   }
 });
@@ -55,5 +55,4 @@ app.use((_req: Request, res: Response) => {
   });
 });
 
-// Exporta como padrão tanto para compatibilidade com @vercel/node Express handler
 export default app;

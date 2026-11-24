@@ -2,7 +2,12 @@ import fs from 'node:fs';
 import { SerialPort } from 'serialport';
 import { ReadlineParser } from '@serialport/parser-readline';
 import { config } from '../config/index.js';
-import { queryOne, run } from '../database/db.js';
+import {
+  getLastLeitura,
+  getConfigValue,
+  insertLeitura,
+  insertSystemEvent
+} from '../database/db.js';
 import {
   parseAndValidateSerialJson,
   processEsp32Total,
@@ -190,7 +195,6 @@ export function scanDevPortsFallback(): Array<{ path: string; manufacturer?: str
       return [];
     }
     const entries = fs.readdirSync('/dev');
-    // Filtra dispositivos seriais clássicos USB e modems CDC ACM
     const serialMatches = entries.filter((name) =>
       /^(ttyUSB\d+|ttyACM\d+|rfcomm\d+|cu\.usbserial|cu\.usbmodem)/i.test(name)
     );
@@ -212,6 +216,7 @@ export class SerialCommunicationService {
   private lastReadingTime: string | null = null;
   private lastEsp32ReportedTotal: number = -1;
   private systemCumulativeLiters: number = 0;
+  private cumulativeLoadedFromDb: boolean = false;
   private lastFlowLmin: number = 0;
   private lastErrorMessage: string | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
@@ -222,21 +227,17 @@ export class SerialCommunicationService {
   private cachedAvailableDevices: DispositivoIdentificado[] = [];
   private hasWarnedUdevMissing: boolean = false;
 
-  constructor() {
-    this.loadInitialCumulativeFromDb();
-  }
-
   /**
-   * Inicializa o total acumulado do banco para continuidade de contagem
+   * Garante carregamento inicial do total acumulado no Supabase (continuidade após cold start)
    */
-  private loadInitialCumulativeFromDb() {
+  public async loadInitialCumulativeFromDb(): Promise<void> {
+    if (this.cumulativeLoadedFromDb) return;
     try {
-      const lastRow = queryOne(
-        `SELECT litros_acumulados FROM leituras ORDER BY id DESC LIMIT 1`
-      );
+      const lastRow = await getLastLeitura();
       if (lastRow && typeof lastRow.litros_acumulados === 'number') {
         this.systemCumulativeLiters = lastRow.litros_acumulados;
       }
+      this.cumulativeLoadedFromDb = true;
     } catch {
       this.systemCumulativeLiters = 0;
     }
@@ -244,7 +245,6 @@ export class SerialCommunicationService {
 
   /**
    * Lista e identifica todas as portas seriais físicas disponíveis no sistema operacional.
-   * Suporta fallback resiliente quando udevadm não está instalado no host/container.
    */
   public async listAvailablePorts(): Promise<DispositivoIdentificado[]> {
     try {
@@ -289,7 +289,6 @@ export class SerialCommunicationService {
       };
     }
 
-    // Prioriza dispositivos reconhecidos (Arduino ou ESP32)
     const target = devices.find(d => d.recomendado) || devices[0];
     const ok = this.connect(target.path, target.baudRecomendado);
 
@@ -308,7 +307,7 @@ export class SerialCommunicationService {
   public connect(portPath: string = this.activePortPath, baudRate: number = this.activeBaudRate): boolean {
     if (this.port && this.port.isOpen) {
       if (this.activePortPath === portPath && this.activeBaudRate === baudRate) {
-        return true; // Já conectado na mesma porta e baudrate
+        return true;
       }
       this.disconnect();
     }
@@ -317,14 +316,12 @@ export class SerialCommunicationService {
     this.activeBaudRate = baudRate;
     this.lastErrorMessage = null;
 
-    // Atualiza representação do dispositivo atual
     this.currentDevice = classificarDispositivoSerial(
       { path: portPath, manufacturer: 'Conectando...' },
       portPath,
       true
     );
 
-    // Se estiver em Linux/macOS e a porta for COM*, valida se é compatível
     if (process.platform !== 'win32' && portPath.toUpperCase().startsWith('COM')) {
       this.isConnected = false;
       this.lastErrorMessage = null;
@@ -334,7 +331,7 @@ export class SerialCommunicationService {
 
     try {
       console.log(`[SERIAL] Conectando à porta ${this.activePortPath} a ${this.activeBaudRate} baud...`);
-      
+
       this.port = new SerialPort({
         path: this.activePortPath,
         baudRate: this.activeBaudRate,
@@ -362,18 +359,20 @@ export class SerialCommunicationService {
         this.lastErrorMessage = null;
         console.log(`[SERIAL] Conexão USB estabelecida com sucesso na porta ${this.activePortPath}`);
 
-        run(
-          `INSERT INTO eventos_sistema (timestamp, tipo, mensagem, detalhe) VALUES (?, 'SERIAL', ?, ?)`,
-          [new Date().toISOString(), 'CONECTADO', `Porta ${this.activePortPath} conectada a ${this.activeBaudRate} bps`]
-        );
+        void insertSystemEvent({
+          timestamp: new Date().toISOString(),
+          tipo: 'SERIAL',
+          mensagem: 'CONECTADO',
+          detalhe: `Porta ${this.activePortPath} conectada a ${this.activeBaudRate} bps`
+        }).catch((dbErr) => console.warn('[SERIAL] Erro ao registrar evento:', dbErr));
       });
 
-      // Trata as linhas de dados recebidas
       this.parser.on('data', (line: string) => {
-        this.handleIncomingLine(line);
+        void this.handleIncomingLine(line).catch((err) => {
+          console.warn('[SERIAL] Erro ao processar leitura serial:', err);
+        });
       });
 
-      // Trata erros de conexão
       this.port.on('error', (err: any) => {
         this.isConnected = false;
         this.lastErrorMessage = `Erro na comunicação serial: ${err.message}`;
@@ -381,15 +380,16 @@ export class SerialCommunicationService {
         this.scheduleReconnect();
       });
 
-      // Trata desconexão física
       this.port.on('close', () => {
         if (this.isConnected) {
           console.warn(`[SERIAL] Porta ${this.activePortPath} desconectada fisicamente.`);
           this.isConnected = false;
-          run(
-            `INSERT INTO eventos_sistema (timestamp, tipo, mensagem, detalhe) VALUES (?, 'SERIAL', 'DESCONECTADO', ?)`,
-            [new Date().toISOString(), `Porta ${this.activePortPath} fechada.`]
-          );
+          void insertSystemEvent({
+            timestamp: new Date().toISOString(),
+            tipo: 'SERIAL',
+            mensagem: 'DESCONECTADO',
+            detalhe: `Porta ${this.activePortPath} fechada.`
+          }).catch((dbErr) => console.warn('[SERIAL] Erro ao registrar evento:', dbErr));
         }
         this.scheduleReconnect();
       });
@@ -403,14 +403,15 @@ export class SerialCommunicationService {
   }
 
   /**
-   * Processa linha de texto recebida do ESP32
+   * Processa linha de texto recebida do ESP32/Arduino (via USB Serial, Web Serial ou Wi-Fi)
    */
-  public handleIncomingLine(rawLine: string): boolean {
+  public async handleIncomingLine(rawLine: string): Promise<boolean> {
     const payload = parseAndValidateSerialJson(rawLine);
     if (!payload) {
-      // Ignora silenciosamente mensagens corrompidas ou ruído de inicialização
       return false;
     }
+
+    await this.loadInitialCumulativeFromDb();
 
     const now = new Date();
     const nowIso = now.toISOString();
@@ -423,14 +424,12 @@ export class SerialCommunicationService {
       this.reconnectTimer = null;
     }
 
-    // Registra o tipo de microcontrolador identificado a partir do payload ou conversor
     if (payload.dispositivo && payload.dispositivo !== 'generico') {
       this.lastDetectedType = payload.dispositivo;
     } else if (this.currentDevice && this.currentDevice.tipo !== 'generico') {
       this.lastDetectedType = this.currentDevice.tipo;
     }
 
-    // Processa acúmulo prevenindo duplicatas e reinicializações do microcontrolador
     const accumulation = processEsp32Total(
       payload.litros_totais,
       this.lastEsp32ReportedTotal,
@@ -442,40 +441,37 @@ export class SerialCommunicationService {
 
     if (accumulation.isReset) {
       const devLabel = this.lastDetectedType === 'arduino' ? 'Arduino' : 'ESP32';
-      run(
-        `INSERT INTO eventos_sistema (timestamp, tipo, mensagem, detalhe) VALUES (?, 'HARDWARE', 'REINICIALIZACAO_DISPOSITIVO', ?)`,
-        [nowIso, `${devLabel} reiniciou contador. Base acumulada mantida em ${this.systemCumulativeLiters.toFixed(2)} L`]
-      );
+      await insertSystemEvent({
+        timestamp: nowIso,
+        tipo: 'HARDWARE',
+        mensagem: 'REINICIALIZACAO_DISPOSITIVO',
+        detalhe: `${devLabel} reiniciou contador. Base acumulada mantida em ${this.systemCumulativeLiters.toFixed(2)} L`
+      });
     }
 
-    // Calcula custos financeiros
-    const tariffM3 = Number(queryOne(`SELECT valor FROM configuracoes WHERE chave = 'tarifa_m3'`)?.valor || 4.50);
+    // Calcula custos financeiros com tarifa configurada no Supabase
+    const tariffStr = await getConfigValue('tarifa_m3');
+    const tariffM3 = Number(tariffStr || 4.50);
     const m3Incremental = litersToCubicMeters(accumulation.incrementalLiters);
     const custoIncremental = calculateCost(m3Incremental, tariffM3);
     const m3Total = litersToCubicMeters(this.systemCumulativeLiters);
     const custoAcumulado = calculateCost(m3Total, tariffM3);
 
     // Avalia anomalias e possíveis vazamentos
-    leakDetector.evaluateReading(payload.vazao_lmin, nowIso);
+    await leakDetector.evaluateReading(payload.vazao_lmin, nowIso);
 
-    // Grava leitura no banco SQLite marcando a origem (arduino, esp32 ou real)
+    // Grava leitura no Supabase marcando a origem (arduino, esp32 ou real)
     const origemGravacao = this.lastDetectedType === 'arduino' ? 'arduino' : (this.lastDetectedType === 'esp32' ? 'esp32' : 'real');
-    run(
-      `INSERT INTO leituras (
-        timestamp, vazao_lmin, litros_incrementais, litros_acumulados,
-        custo_incremental, custo_acumulado, status, origem
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        nowIso,
-        payload.vazao_lmin,
-        accumulation.incrementalLiters,
-        this.systemCumulativeLiters,
-        custoIncremental,
-        custoAcumulado,
-        payload.status,
-        origemGravacao
-      ]
-    );
+    await insertLeitura({
+      timestamp: nowIso,
+      vazao_lmin: payload.vazao_lmin,
+      litros_incrementais: accumulation.incrementalLiters,
+      litros_acumulados: this.systemCumulativeLiters,
+      custo_incremental: custoIncremental,
+      custo_acumulado: custoAcumulado,
+      status: payload.status,
+      origem: origemGravacao
+    });
 
     return true;
   }
@@ -489,7 +485,6 @@ export class SerialCommunicationService {
       this.reconnectTimer = null;
       if (this.isConnected) return;
 
-      // Não tenta reconectar a COM* em sistemas não-Windows
       if (process.platform !== 'win32' && this.activePortPath.toUpperCase().startsWith('COM')) {
         return;
       }
@@ -529,8 +524,18 @@ export class SerialCommunicationService {
   /**
    * Retorna o estado atual da comunicação serial
    */
-  public getStatus(): SerialStatusInfo {
-    const tariffM3 = Number(queryOne(`SELECT valor FROM configuracoes WHERE chave = 'tarifa_m3'`)?.valor || 4.50);
+  public async getStatus(): Promise<SerialStatusInfo> {
+    let tariffM3 = config.defaultTariffM3;
+    try {
+      await this.loadInitialCumulativeFromDb();
+      const tariffStr = await getConfigValue('tarifa_m3');
+      if (tariffStr !== null) {
+        tariffM3 = Number(tariffStr || config.defaultTariffM3);
+      }
+    } catch {
+      // Em rotas públicas de diagnóstico sem DB inicializado, mantém valores padrão
+    }
+
     const totalM3 = litersToCubicMeters(this.systemCumulativeLiters);
     const totalCost = calculateCost(totalM3, tariffM3);
 
@@ -550,10 +555,11 @@ export class SerialCommunicationService {
   }
 
   /**
-   * Atualiza a base de consumo acumulado do sistema (usado pelo simulador ou reset administrativo)
+   * Atualiza a base de consumo acumulado do sistema
    */
   public setSystemCumulative(liters: number) {
     this.systemCumulativeLiters = Math.max(0, liters);
+    this.cumulativeLoadedFromDb = true;
   }
 }
 
