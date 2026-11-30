@@ -1,5 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
-import { validateSession, SessionData } from '../utils/security.js';
+import { resolveValidSession, extractCandidateSessionTokens, SessionData } from '../utils/security.js';
 
 // Estende a interface Request do Express para incluir o usuário autenticado
 declare global {
@@ -14,17 +14,13 @@ declare global {
  * Middleware para proteção obrigatória de endpoints privados
  */
 export function requireAuth(req: Request, res: Response, next: NextFunction): void {
-  // Busca o token no cookie seguro ou no header Authorization Bearer
-  let token: string | undefined = req.cookies?.sgh_session;
+  const candidates = extractCandidateSessionTokens({
+    authorizationHeader: req.headers.authorization,
+    cookieToken: req.cookies?.sgh_session,
+    rawCookieHeader: req.headers.cookie
+  });
 
-  if (!token && req.headers.authorization) {
-    const parts = req.headers.authorization.split(' ');
-    if (parts.length === 2 && parts[0] === 'Bearer') {
-      token = parts[1];
-    }
-  }
-
-  if (!token) {
+  if (candidates.length === 0) {
     res.status(401).json({
       sucesso: false,
       erro: 'Acesso não autorizado. Faça login para continuar.',
@@ -33,8 +29,13 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
     return;
   }
 
-  const session = validateSession(token);
-  if (!session) {
+  const resolved = resolveValidSession({
+    authorizationHeader: req.headers.authorization,
+    cookieToken: req.cookies?.sgh_session,
+    rawCookieHeader: req.headers.cookie
+  });
+
+  if (!resolved) {
     res.status(401).json({
       sucesso: false,
       erro: 'Sessão não encontrada. Faça login para continuar.',
@@ -43,6 +44,6 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
     return;
   }
 
-  req.user = session;
+  req.user = resolved.session;
   next();
 }

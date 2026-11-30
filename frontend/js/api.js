@@ -7,16 +7,30 @@
 
 const API_BASE = '/api';
 
-// Token mantido em memória e opcionalmente sincronizado para suporte a iframes com restrição de cookies 3P
+// Token mantido em memória e sincronizado entre storages para suportar Vercel e iframes com restrição de cookies 3P
 let inMemorySessionToken = '';
 
 function getAuthToken() {
   if (inMemorySessionToken) return inMemorySessionToken;
   try {
-    return sessionStorage.getItem('sgh_session_token') || '';
+    const fromSession = sessionStorage.getItem('sgh_session_token') || '';
+    if (fromSession) {
+      inMemorySessionToken = fromSession;
+      return fromSession;
+    }
   } catch {
-    return '';
+    // Ignora se sessionStorage não estiver disponível
   }
+  try {
+    const fromLocal = localStorage.getItem('sgh_session_token') || '';
+    if (fromLocal) {
+      inMemorySessionToken = fromLocal;
+      return fromLocal;
+    }
+  } catch {
+    // Ignora se localStorage não estiver disponível
+  }
+  return '';
 }
 
 function setAuthToken(token) {
@@ -28,7 +42,16 @@ function setAuthToken(token) {
       sessionStorage.removeItem('sgh_session_token');
     }
   } catch {
-    // Ignora se storage não estiver disponível
+    // Ignora se sessionStorage não estiver disponível
+  }
+  try {
+    if (token) {
+      localStorage.setItem('sgh_session_token', token);
+    } else {
+      localStorage.removeItem('sgh_session_token');
+    }
+  } catch {
+    // Ignora se localStorage não estiver disponível
   }
 }
 

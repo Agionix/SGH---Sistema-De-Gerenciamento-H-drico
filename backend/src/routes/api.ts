@@ -32,7 +32,8 @@ import {
   hashPassword,
   verifyPassword,
   createSession,
-  validateSession,
+  resolveValidSession,
+  extractCandidateSessionTokens,
   destroySession,
   checkLoginRateLimit,
   recordFailedLogin,
@@ -45,34 +46,46 @@ import { litersToCubicMeters, calculateCost } from '../utils/hydraulic.js';
 
 export const apiRouter = Router();
 
-function setSessionCookie(req: Request, res: Response, token: string): void {
-  const isHttps =
+function isHttpsRequest(req: Request): boolean {
+  return (
     req.secure ||
     req.headers['x-forwarded-proto'] === 'https' ||
-    process.env.NODE_ENV === 'production';
+    Boolean(process.env.VERCEL)
+  );
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  const isHttps = isHttpsRequest(req);
+  const isCrossSite = req.headers['sec-fetch-site'] === 'cross-site';
+  const usePartitioned = isHttps && isCrossSite;
 
   res.cookie('sgh_session', token, {
     httpOnly: true,
     secure: isHttps,
-    sameSite: isHttps ? 'none' : 'lax',
-    partitioned: isHttps,
+    sameSite: usePartitioned ? 'none' : 'lax',
+    ...(usePartitioned ? { partitioned: true } : {}),
     path: '/',
     maxAge: 365 * 24 * 60 * 60 * 1000
   } as Record<string, unknown>);
 }
 
 function clearSessionCookie(req: Request, res: Response): void {
-  const isHttps =
-    req.secure ||
-    req.headers['x-forwarded-proto'] === 'https' ||
-    process.env.NODE_ENV === 'production';
+  const isHttps = isHttpsRequest(req);
 
   res.clearCookie('sgh_session', {
     path: '/',
     secure: isHttps,
-    sameSite: isHttps ? 'none' : 'lax',
-    partitioned: isHttps
+    sameSite: 'lax'
   } as Record<string, unknown>);
+
+  if (isHttps) {
+    res.clearCookie('sgh_session', {
+      path: '/',
+      secure: true,
+      sameSite: 'none',
+      partitioned: true
+    } as Record<string, unknown>);
+  }
 }
 
 function safeCompareSecret(supplied: string, expected: string): boolean {
@@ -123,25 +136,18 @@ apiRouter.get('/saude', async (_req: Request, res: Response) => {
  * GET /api/sessao — Verifica se o usuário possui sessão ativa válida e fornece sessão Supabase RLS
  */
 apiRouter.get('/sessao', async (req: Request, res: Response) => {
-  let token: string | undefined = req.cookies?.sgh_session;
+  const resolved = resolveValidSession({
+    authorizationHeader: req.headers.authorization,
+    cookieToken: req.cookies?.sgh_session,
+    rawCookieHeader: req.headers.cookie
+  });
 
-  if (!token && req.headers.authorization) {
-    const parts = req.headers.authorization.split(' ');
-    if (parts.length === 2 && parts[0] === 'Bearer') {
-      token = parts[1];
-    }
-  }
-
-  if (!token) {
+  if (!resolved) {
     res.json({ autenticado: false });
     return;
   }
 
-  const session = validateSession(token);
-  if (!session) {
-    res.json({ autenticado: false });
-    return;
-  }
+  const { session } = resolved;
 
   const publicCreds = getPublicSupabaseCredentials();
   const supabaseSession = await mintSupabaseAuthSession(session.username, session.role);
@@ -501,16 +507,13 @@ apiRouter.post('/recuperar-conta', async (req: Request, res: Response): Promise<
  * POST /api/logout — Encerramento da sessão
  */
 apiRouter.post('/logout', (req: Request, res: Response) => {
-  let token = req.cookies?.sgh_session;
+  const tokens = extractCandidateSessionTokens({
+    authorizationHeader: req.headers.authorization,
+    cookieToken: req.cookies?.sgh_session,
+    rawCookieHeader: req.headers.cookie
+  });
 
-  if (!token && req.headers.authorization) {
-    const parts = req.headers.authorization.split(' ');
-    if (parts.length === 2 && parts[0] === 'Bearer') {
-      token = parts[1];
-    }
-  }
-
-  if (token) {
+  for (const token of tokens) {
     destroySession(token);
   }
 

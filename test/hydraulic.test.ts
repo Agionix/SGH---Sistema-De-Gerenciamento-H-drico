@@ -14,6 +14,7 @@ import {
   verifyPassword,
   createSession,
   validateSession,
+  resolveValidSession,
   destroySession,
   checkLoginRateLimit,
   recordFailedLogin,
@@ -400,8 +401,29 @@ test('Criação e validação de sessão HMAC preserva role exata do usuário', 
   assert.equal(coldReconstructed?.username, 'operador_hidraulico');
   assert.equal(coldReconstructed?.role, 'operador');
 
+  // Simula userId UUID vindo de tabela preexistente e reconstrução cold-start
+  const uuidId = 'c8a1f3b2-9c2d-4e7a-8b11-1234567890ab';
+  const uuidToken = createSession({ id: uuidId, username: 'uuid_user', role: 'admin' });
+  destroySession(uuidToken);
+  const uuidSession = validateSession(uuidToken);
+  assert.equal(uuidSession?.userId, uuidId);
+  assert.equal(uuidSession?.username, 'uuid_user');
+
+  // Token Bearer válido ou segundo cookie válido prevalecem sobre cookie antigo inválido
   const tamperedToken = adminToken.slice(0, -4) + 'abcd';
   assert.equal(validateSession(tamperedToken), null);
+  const resolvedWithStaleCookie = resolveValidSession({
+    authorizationHeader: `Bearer ${uuidToken}`,
+    cookieToken: tamperedToken,
+    rawCookieHeader: `sgh_session=${tamperedToken}; sgh_session=${adminToken}`
+  });
+  assert.equal(resolvedWithStaleCookie?.session.username, 'uuid_user');
+
+  const resolvedWithDuplicateCookies = resolveValidSession({
+    cookieToken: tamperedToken,
+    rawCookieHeader: `sgh_session=${tamperedToken}; sgh_session=${encodeURIComponent(adminToken)}`
+  });
+  assert.equal(resolvedWithDuplicateCookies?.session.username, 'admin_sgh');
 });
 
 test('Rate limiting de tentativas de login contra força bruta', () => {

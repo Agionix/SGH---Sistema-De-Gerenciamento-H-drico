@@ -12,7 +12,7 @@ export interface UserRecord {
 }
 
 export interface SessionData {
-  userId: number;
+  userId: number | string;
   username: string;
   role: string;
 }
@@ -64,12 +64,13 @@ export function verifyPassword(password: string, hash: string, salt: string): bo
 /**
  * Cria uma sessão segura com token assinado via HMAC-SHA256
  */
-export function createSession(user: { id: number; username: string; role: string }): string {
+export function createSession(user: { id: number | string; username: string; role: string }): string {
   const randomPayload = crypto.randomBytes(32).toString('hex');
   const timestamp = Date.now();
+  const safeId = String(user.id).replace(/:/g, '').trim();
   const safeRole = (user.role || 'operador').replace(/:/g, '');
   const safeUsername = user.username.replace(/:/g, '');
-  const sessionString = `${user.id}:${safeUsername}:${safeRole}:${timestamp}:${randomPayload}`;
+  const sessionString = `${safeId}:${safeUsername}:${safeRole}:${timestamp}:${randomPayload}`;
 
   const signature = crypto
     .createHmac('sha256', config.sessionSecret)
@@ -80,7 +81,7 @@ export function createSession(user: { id: number; username: string; role: string
 
   // Sessão permanente até logout explícito (sem expiração por inatividade)
   activeSessions.set(token, {
-    userId: user.id,
+    userId: /^\d+$/.test(safeId) ? Number(safeId) : safeId,
     username: safeUsername,
     role: safeRole
   });
@@ -94,10 +95,15 @@ export function createSession(user: { id: number; username: string; role: string
 export function validateSession(token: string): SessionData | null {
   if (!token || typeof token !== 'string') return null;
 
-  const parts = token.split('.');
+  const trimmed = token.trim();
+  const parts = trimmed.split('.');
   if (parts.length !== 2) return null;
 
   const [payloadBase64, signature] = parts;
+  if (!payloadBase64 || !signature || !/^[a-f0-9]+$/i.test(signature)) {
+    return null;
+  }
+
   let sessionString = '';
   try {
     sessionString = Buffer.from(payloadBase64, 'base64url').toString('utf-8');
@@ -117,29 +123,95 @@ export function validateSession(token: string): SessionData | null {
     return null;
   }
 
-  const session = activeSessions.get(token);
+  const session = activeSessions.get(trimmed);
   if (session) return session;
 
   // Em ambientes serverless (Vercel) onde instâncias reiniciam, reconstrói os dados
   // de sessão a partir do payload assinado com segurança criptográfica HMAC-SHA256
   try {
     const payloadParts = sessionString.split(':');
-    const userId = parseInt(payloadParts[0], 10);
-    const username = payloadParts[1] || '';
+    const rawUserId = (payloadParts[0] || '').trim();
+    const username = (payloadParts[1] || '').trim();
     const role = payloadParts.length >= 5 ? payloadParts[2] : 'operador';
-    if (!Number.isFinite(userId) || !username) {
+    if (!rawUserId || !username) {
       return null;
     }
+    const parsedUserId: number | string = /^\d+$/.test(rawUserId) ? Number(rawUserId) : rawUserId;
     const reconstructed: SessionData = {
-      userId,
+      userId: parsedUserId,
       username,
       role: role || 'operador'
     };
-    activeSessions.set(token, reconstructed);
+    activeSessions.set(trimmed, reconstructed);
     return reconstructed;
   } catch {
     return null;
   }
+}
+
+/**
+ * Extrai todos os possíveis tokens (Authorization Bearer + cookies sgh_session)
+ * evitando que um cookie antigo/duplicado invalide um token Bearer recém-emitido.
+ */
+export function extractCandidateSessionTokens(input: {
+  authorizationHeader?: string;
+  cookieToken?: string;
+  rawCookieHeader?: string;
+}): string[] {
+  const candidates: string[] = [];
+  const pushUnique = (val?: string) => {
+    const clean = typeof val === 'string' ? val.trim() : '';
+    if (clean && !candidates.includes(clean)) {
+      candidates.push(clean);
+    }
+  };
+
+  if (input.authorizationHeader) {
+    const parts = input.authorizationHeader.trim().split(/\s+/);
+    if (parts.length === 2 && /^Bearer$/i.test(parts[0])) {
+      pushUnique(parts[1]);
+    }
+  }
+
+  if (input.cookieToken) {
+    pushUnique(input.cookieToken);
+  }
+
+  if (input.rawCookieHeader) {
+    for (const pair of input.rawCookieHeader.split(';')) {
+      const eqIdx = pair.indexOf('=');
+      if (eqIdx === -1) continue;
+      const name = pair.slice(0, eqIdx).trim();
+      if (name === 'sgh_session') {
+        const rawVal = pair.slice(eqIdx + 1).trim();
+        try {
+          pushUnique(decodeURIComponent(rawVal));
+        } catch {
+          pushUnique(rawVal);
+        }
+      }
+    }
+  }
+
+  return candidates;
+}
+
+/**
+ * Valida a requisição aceitando o primeiro token de sessão válido entre Bearer e cookies
+ */
+export function resolveValidSession(input: {
+  authorizationHeader?: string;
+  cookieToken?: string;
+  rawCookieHeader?: string;
+}): { token: string; session: SessionData } | null {
+  const candidates = extractCandidateSessionTokens(input);
+  for (const token of candidates) {
+    const session = validateSession(token);
+    if (session) {
+      return { token, session };
+    }
+  }
+  return null;
 }
 
 /**
