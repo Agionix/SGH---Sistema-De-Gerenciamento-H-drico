@@ -6,7 +6,7 @@ import {
   litersToCubicMeters,
   calculateCost,
   processEsp32Total,
-  parseAndValidateSerialJson
+  parseAndValidateWifiTelemetry
 } from '../backend/src/utils/hydraulic.js';
 import {
   generateSalt,
@@ -19,36 +19,42 @@ import {
   resetLoginAttempts
 } from '../backend/src/utils/security.js';
 import { LeakDetectorService } from '../backend/src/services/leakDetector.js';
-import { classificarDispositivoSerial, scanDevPortsFallback, serialService } from '../backend/src/services/serialService.js';
+import { WifiTelemetryService, computeDeviceConnectionState } from '../backend/src/services/telemetryService.js';
 import {
   initDatabase,
   setSupabaseClientForTest,
-  isDatabaseFallbackMode,
   findUserByUsername,
   findUserByUsernameInsensitive,
   createUser,
+  countUsers,
   updateUserPassword,
   getAllConfigs,
+  getAllDispositivos,
+  updateDispositivoNome,
+  deleteDispositivo,
   getLeiturasPaginated,
   deleteAlertsByValue,
+  rotateDeviceIngestToken,
+  verifyDeviceIngestToken,
   createBackup
 } from '../backend/src/database/db.js';
-import { simulationService } from '../backend/src/services/simulationService.js';
 
 /**
- * Cliente Supabase em memória exclusivo para testes unitários offline
- * Simula o comportamento das operações usadas em db.ts nas 5 tabelas
+ * Cliente Supabase em memória exclusivo para testes unitários locais
+ * Simula o comportamento das operações usadas em db.ts nas 6 tabelas do esquema
  */
 function createMockSupabaseClient() {
   const tables: Record<string, any[]> = {
     users: [],
     configuracoes: [],
+    dispositivos: [],
     leituras: [],
     alertas: [],
     eventos_sistema: []
   };
   const autoIds: Record<string, number> = {
     users: 1,
+    dispositivos: 1,
     leituras: 1,
     alertas: 1,
     eventos_sistema: 1
@@ -58,7 +64,7 @@ function createMockSupabaseClient() {
     let operation: 'select' | 'insert' | 'update' | 'upsert' | 'delete' = 'select';
     let payload: any = null;
     let upsertOpts: any = {};
-    let selectCols: string = '*';
+    let selectCols = '*';
     let selectOpts: any = {};
     const filters: Array<(row: any) => boolean> = [];
     let orderCol: string | null = null;
@@ -152,6 +158,9 @@ function createMockSupabaseClient() {
               if (table === 'users' && rows.some((u) => u.username === item.username)) {
                 return resolve({ data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint' } });
               }
+              if (table === 'dispositivos' && rows.some((d) => d.device_id === item.device_id)) {
+                return resolve({ data: null, error: { code: '23505', message: 'duplicate device_id' } });
+              }
               const row = { ...item };
               if (autoIds[table] !== undefined && row.id === undefined) {
                 row.id = autoIds[table]++;
@@ -191,6 +200,13 @@ function createMockSupabaseClient() {
                 updated.push({ ...rows[i] });
               }
             }
+            if (expectSingle) {
+              if (updated.length === 0) return resolve({ data: null, error: { message: 'No rows found' } });
+              return resolve({ data: updated[0], error: null });
+            }
+            if (expectMaybeSingle) {
+              return resolve({ data: updated[0] ?? null, error: null });
+            }
             return resolve({ data: selectOpts.returnRows ? updated : null, error: null });
           }
 
@@ -205,8 +221,10 @@ function createMockSupabaseClient() {
 
           if (orderCol) {
             matched.sort((a, b) => {
-              if (a[orderCol!] < b[orderCol!]) return orderAsc ? -1 : 1;
-              if (a[orderCol!] > b[orderCol!]) return orderAsc ? 1 : -1;
+              const av = a[orderCol!] ?? '';
+              const bv = b[orderCol!] ?? '';
+              if (av < bv) return orderAsc ? -1 : 1;
+              if (av > bv) return orderAsc ? 1 : -1;
               return 0;
             });
           }
@@ -253,7 +271,6 @@ function createMockSupabaseClient() {
   } as any;
 }
 
-// Configura o mock do Supabase para os testes unitários offline
 setSupabaseClientForTest(createMockSupabaseClient());
 
 // ==============================================================================
@@ -308,56 +325,49 @@ test('Incremento contínuo sem reinicialização do ESP32', () => {
 });
 
 // ==============================================================================
-// 4. TESTES DE PARSER E VALIDAÇÃO JSON SERIAL
+// 4. TESTES DE VALIDAÇÃO DE PAYLOAD WI-FI DO ESP32
 // ==============================================================================
-test('Parser serial aceita JSON válido e rejeita lixo serial', () => {
-  const validLine = '{"vazao_lmin":3.46,"litros_totais":10.5,"status":"normal"}';
-  const parsed = parseAndValidateSerialJson(validLine);
+test('parseAndValidateWifiTelemetry aceita JSON Wi-Fi válido com MAC dinâmico e rejeita inválidos', () => {
+  const validObj = {
+    device_id: '24:6F:28:AB:CD:EF',
+    device_name: 'Hidrômetro Principal',
+    vazao_lmin: 4.35,
+    litros_totais: 128.4,
+    status: 'normal',
+    ssid_wifi: 'Rede_Hidraulica',
+    rssi_dbm: -58,
+    ip_local: '192.168.1.42',
+    firmware_versao: '3.0.0-wifi',
+    timestamp: '2026-11-30T10:15:00.000Z'
+  };
+
+  const parsed = parseAndValidateWifiTelemetry(validObj);
   assert.notEqual(parsed, null);
-  assert.equal(parsed?.vazao_lmin, 3.46);
-  assert.equal(parsed?.litros_totais, 10.5);
-  assert.equal(parsed?.status, 'normal');
+  assert.equal(parsed?.device_id, '24:6F:28:AB:CD:EF');
+  assert.equal(parsed?.vazao_lmin, 4.35);
+  assert.equal(parsed?.litros_totais, 128.4);
+  assert.equal(parsed?.ssid_wifi, 'Rede_Hidraulica');
+  assert.equal(parsed?.rssi_dbm, -58);
+  assert.equal(parsed?.ip_local, '192.168.1.42');
 
-  assert.equal(parseAndValidateSerialJson(''), null);
-  assert.equal(parseAndValidateSerialJson('Lixo de boot ESP32 rst:0x1'), null);
-  assert.equal(parseAndValidateSerialJson('{"vazao_lmin": "texto_invalido"}'), null);
-  assert.equal(parseAndValidateSerialJson('{"vazao_lmin": -10}'), null);
+  const localeParsed = parseAndValidateWifiTelemetry(
+    JSON.stringify({ mac: 'AA:BB:CC:11:22:33', vazao: '3,46', total: '10,50', rssi: -64 })
+  );
+  assert.ok(localeParsed);
+  assert.equal(localeParsed?.device_id, 'AA:BB:CC:11:22:33');
+  assert.equal(localeParsed?.vazao_lmin, 3.46);
+  assert.equal(localeParsed?.litros_totais, 10.5);
 
-  const arduinoCsv = parseAndValidateSerialJson('5.25,18.40');
-  assert.ok(arduinoCsv);
-  assert.equal(arduinoCsv?.vazao_lmin, 5.25);
-  assert.equal(arduinoCsv?.litros_totais, 18.40);
-  assert.equal(arduinoCsv?.dispositivo, 'arduino');
-
-  const arduinoJson = parseAndValidateSerialJson('{"vazao": 2.80, "total": 45.10, "dispositivo": "arduino"}');
-  assert.ok(arduinoJson);
-  assert.equal(arduinoJson?.vazao_lmin, 2.80);
-  assert.equal(arduinoJson?.litros_totais, 45.10);
-  assert.equal(arduinoJson?.dispositivo, 'arduino');
-
-  const arduinoKv = parseAndValidateSerialJson('VAZAO:4.10;TOTAL:22.50');
-  assert.ok(arduinoKv);
-  assert.equal(arduinoKv?.vazao_lmin, 4.10);
-  assert.equal(arduinoKv?.litros_totais, 22.50);
-
-  const ideMonitorLine = '18:11:02.734 -> {"vazao_lmin":0.00,"litros_totais":2.84,"status":"normal","dispositivo":"esp32"}';
-  const ideParsed = parseAndValidateSerialJson(ideMonitorLine);
-  assert.ok(ideParsed, 'Deve extrair e interpretar o JSON mesmo com timestamp da IDE');
-  assert.equal(ideParsed?.vazao_lmin, 0.00);
-
-  const stringNumbers = parseAndValidateSerialJson('{"vazao_lmin":"3.46","litros_totais":"10.50"}');
-  assert.ok(stringNumbers);
-  assert.equal(stringNumbers?.vazao_lmin, 3.46);
-  assert.equal(stringNumbers?.litros_totais, 10.50);
-
-  const commaDecimal = parseAndValidateSerialJson('{"vazao":"3,46","total":"10,50"}');
-  assert.ok(commaDecimal);
-  assert.equal(commaDecimal?.vazao_lmin, 3.46);
-  assert.equal(commaDecimal?.litros_totais, 10.50);
+  // Sem device_id deve rejeitar (proibido ID fixo)
+  assert.equal(parseAndValidateWifiTelemetry({ vazao_lmin: 2.5, litros_totais: 10 }), null);
+  // Valores negativos ou corrompidos devem rejeitar
+  assert.equal(parseAndValidateWifiTelemetry({ device_id: 'AA:BB:CC:11:22:33', vazao_lmin: -1, litros_totais: 10 }), null);
+  assert.equal(parseAndValidateWifiTelemetry('texto inválido'), null);
+  assert.equal(parseAndValidateWifiTelemetry(null), null);
 });
 
 // ==============================================================================
-// 5. TESTES DE AUTENTICAÇÃO E SESSÃO
+// 5. TESTES DE AUTENTICAÇÃO E SESSÃO (SCRYPT + HMAC COM PAPEL REAL)
 // ==============================================================================
 test('Hash de senha com salt e verificação segura scrypt', () => {
   const salt = generateSalt();
@@ -369,15 +379,20 @@ test('Hash de senha com salt e verificação segura scrypt', () => {
   assert.equal(verifyPassword('', hash, salt), false, 'Senha vazia deve falhar');
 });
 
-test('Criação e validação de sessão assinada via HMAC', () => {
-  const token = createSession({ id: 1, username: 'admin', role: 'admin' });
-  assert.ok(token && token.includes('.'), 'Token deve conter assinatura com ponto');
+test('Criação e validação de sessão HMAC preserva role exata do usuário', () => {
+  const adminToken = createSession({ id: 1, username: 'admin_sgh', role: 'admin' });
+  assert.ok(adminToken && adminToken.includes('.'));
+  const adminSession = validateSession(adminToken);
+  assert.equal(adminSession?.username, 'admin_sgh');
+  assert.equal(adminSession?.role, 'admin');
 
-  const session = validateSession(token);
-  assert.notEqual(session, null);
-  assert.equal(session?.username, 'admin');
+  const opToken = createSession({ id: 2, username: 'operador_hidraulico', role: 'operador' });
+  const opSession = validateSession(opToken);
+  assert.equal(opSession?.username, 'operador_hidraulico');
+  assert.equal(opSession?.role, 'operador');
+  assert.equal(opSession?.userId, 2);
 
-  const tamperedToken = token.slice(0, -4) + 'abcd';
+  const tamperedToken = adminToken.slice(0, -4) + 'abcd';
   assert.equal(validateSession(tamperedToken), null);
 });
 
@@ -401,28 +416,105 @@ test('Rate limiting de tentativas de login contra força bruta', () => {
 });
 
 // ==============================================================================
-// 6. TESTES DE PERSISTÊNCIA SUPABASE (POSTGRESQL)
+// 6. TESTES DE PERSISTÊNCIA SUPABASE E TOKEN DE DISPOSITIVO
 // ==============================================================================
-test('Inicialização e consultas no Supabase', async () => {
+test('Inicialização no Supabase sem usuários hardcoded e validação do token de dispositivo SHA-256', async () => {
   const client = await initDatabase();
   assert.ok(client, 'Instância do Supabase deve existir');
 
-  const admin = await findUserByUsername('admin');
-  assert.ok(admin, 'Usuário admin deve existir no banco');
-  assert.equal(admin?.role, 'admin');
-
   const configs = await getAllConfigs();
-  assert.ok(configs.length >= 8, 'Devem existir as configurações padrão');
+  assert.ok(configs.length >= 10, 'Devem existir as configurações hidráulicas padrão');
+  assert.equal(configs.some((c) => c.chave === 'device_ingest_token_hash'), false, 'Hash sensível não deve vazar para UI');
+
+  const rotatedToken = await rotateDeviceIngestToken();
+  assert.ok(rotatedToken.startsWith('sgh_dev_'));
+  assert.equal(await verifyDeviceIngestToken(rotatedToken), true);
+  assert.equal(await verifyDeviceIngestToken('token_invalido'), false);
 });
 
 // ==============================================================================
-// 7. TESTE DE DETECÇÃO DE VAZAMENTO E RUPTURA
+// 7. TESTES DE TELEMETRIA WI-FI, ESTADO CONECTADO/DESCONECTADO E DETECÇÃO DE VAZAMENTO
 // ==============================================================================
-test('Detector de vazamento identifica ruptura crítica de fluxo', async () => {
+test('WifiTelemetryService ingere dados reais do ESP32, atualiza dispositivos e detecta ruptura', async () => {
+  await initDatabase();
+  const telemetry = new WifiTelemetryService();
+  const deviceMac = 'A4:CF:12:98:76:54';
+  const nowIso = new Date().toISOString();
+
+  const ingest1 = await telemetry.ingestWifiPayload({
+    device_id: deviceMac,
+    device_name: 'Reservatório Superior',
+    vazao_lmin: 5.2,
+    litros_totais: 10.0,
+    status: 'normal',
+    ssid_wifi: 'Planta_WiFi',
+    rssi_dbm: -52,
+    ip_local: '10.0.0.88',
+    firmware_versao: '3.0.0-wifi',
+    timestamp: nowIso
+  });
+
+  assert.equal(ingest1.sucesso, true);
+  assert.equal(ingest1.dispositivo?.device_id, deviceMac);
+  assert.equal(ingest1.dispositivo?.conectado, true);
+
+  // Segunda leitura com incremento real e ruptura > limite padrão (25 L/min)
+  const laterIso = new Date().toISOString();
+  const ingest2 = await telemetry.ingestWifiPayload({
+    device_id: deviceMac,
+    vazao_lmin: 35.5,
+    litros_totais: 14.5,
+    status: 'vazamento',
+    ssid_wifi: 'Planta_WiFi',
+    rssi_dbm: -54,
+    ip_local: '10.0.0.88',
+    timestamp: laterIso
+  });
+
+  assert.equal(ingest2.sucesso, true);
+  assert.equal(ingest2.litros_acumulados, 4.5);
+
+  const summary = await telemetry.getLiveSummary();
+  assert.equal(summary.conectado, true);
+  assert.equal(summary.status_conexao, 'conectado');
+  assert.equal(summary.supabase_sincronizado, true);
+  assert.equal(summary.ultimo_fluxo_lmin, 35.5);
+
+  const hist = await getLeiturasPaginated({ page: 1, limit: 10, periodo: 'todos' });
+  assert.ok(hist.itens.length >= 2);
+  assert.equal(hist.itens[0].origem, 'esp32_wifi');
+
+  const dispositivos = await getAllDispositivos();
+  const target = dispositivos.find((d) => d.device_id === deviceMac);
+  assert.ok(target);
+  const renamed = await updateDispositivoNome(target!.id, 'Bloco B - Tubulação');
+  assert.equal(renamed?.nome, 'Bloco B - Tubulação');
+
+  // Teste de expiração de conexão por timeout
+  const staleState = computeDeviceConnectionState(
+    {
+      ...target!,
+      ultima_comunicacao_em: new Date(Date.now() - 120_000).toISOString()
+    },
+    20
+  );
+  assert.equal(staleState.conectado, false);
+  assert.equal(staleState.status_conexao, 'desconectado');
+
+  await deleteDispositivo(target!.id);
+  await deleteAlertsByValue(35.5);
+});
+
+test('Detector de vazamento identifica ruptura crítica e avalia saúde da conexão Wi-Fi', async () => {
   await initDatabase();
   const detector = new LeakDetectorService();
+
+  assert.equal(detector.evaluateConnectionHealth(null, 20), 'desconectado');
+  assert.equal(detector.evaluateConnectionHealth(new Date(Date.now() - 30_000).toISOString(), 20), 'desconectado');
+  assert.equal(detector.evaluateConnectionHealth(new Date().toISOString(), 20), 'normal');
+
   const alerts = await detector.evaluateReading(35.5);
-  const critical = alerts.find(a => a.tipo === 'FLUXO_EXCESSIVO');
+  const critical = alerts.find((a) => a.tipo === 'FLUXO_EXCESSIVO');
   assert.ok(critical, 'Deve acionar alerta de fluxo excessivo / ruptura');
   assert.equal(critical?.severidade, 'critica');
 
@@ -430,18 +522,19 @@ test('Detector de vazamento identifica ruptura crítica de fluxo', async () => {
 });
 
 // ==============================================================================
-// 8. TESTE DE CRIAÇÃO DE NOVA CONTA (REGISTRO)
+// 8. TESTES DE USUÁRIOS, RECUPERAÇÃO E SNAPSHOT SANITIZADO
 // ==============================================================================
-test('Criação de nova conta de operador e rejeição de duplicatas', async () => {
+test('Criação de usuário, recuperação de senha e exportação sanitizada sem segredos', async () => {
   await initDatabase();
   const testUser = 'operador_teste_' + Date.now();
-  const rawPass = 'senhaForte123';
+  const oldPass = 'senhaAntiga123';
+  const newPass = 'senhaNovaAtualizada456';
 
   const salt = generateSalt();
-  const hash = hashPassword(rawPass, salt);
+  const hash = hashPassword(oldPass, salt);
   const now = new Date().toISOString();
 
-  await createUser({
+  const created = await createUser({
     username: testUser,
     password_hash: hash,
     salt,
@@ -450,145 +543,37 @@ test('Criação de nova conta de operador e rejeição de duplicatas', async () 
     last_login: now
   });
 
-  const created = await findUserByUsername(testUser);
-  assert.ok(created, 'Usuário deve ser persistido no Supabase');
-  assert.equal(created?.username, testUser);
-  assert.equal(created?.role, 'operador');
-  assert.equal(verifyPassword(rawPass, created?.password_hash, created?.salt), true);
+  assert.ok((await countUsers()) >= 1);
+  const byExact = await findUserByUsername(testUser);
+  assert.equal(byExact?.role, 'operador');
 
-  const checkDuplicate = await findUserByUsernameInsensitive(testUser.toUpperCase());
-  assert.ok(checkDuplicate !== null, 'Consulta deve identificar que usuário já existe');
-});
-
-// ==============================================================================
-// 9. TESTE DE RECUPERAÇÃO DE CONTA
-// ==============================================================================
-test('Recuperação de conta com Chave Mestra e redefinição segura de senha', async () => {
-  await initDatabase();
-  const recoverUser = 'usuario_recuperar_' + Date.now();
-  const oldPass = 'senhaAntiga123';
-  const newPass = 'senhaNovaAtualizada456';
-  const masterKey = 'SGH-RECOVERY-2026';
-
-  const saltInitial = generateSalt();
-  const hashInitial = hashPassword(oldPass, saltInitial);
-  const now = new Date().toISOString();
-
-  const createdUser = await createUser({
-    username: recoverUser,
-    password_hash: hashInitial,
-    salt: saltInitial,
-    role: 'operador',
-    created_at: now,
-    last_login: now
-  });
-
-  const invalidKey = 'CHAVE-ERRADA';
-  assert.notEqual(invalidKey, masterKey, 'Chave errada não deve bater com a chave mestra');
+  const byInsensitive = await findUserByUsernameInsensitive(testUser.toUpperCase());
+  assert.ok(byInsensitive !== null);
 
   const newSalt = generateSalt();
   const newHash = hashPassword(newPass, newSalt);
+  await updateUserPassword(created.id, newHash, newSalt, now);
 
-  await updateUserPassword(createdUser.id, newHash, newSalt, now);
+  const updated = await findUserByUsername(testUser);
+  assert.ok(updated, 'Usuário atualizado deve existir');
+  assert.equal(verifyPassword(newPass, updated.password_hash, updated.salt), true);
+  assert.equal(verifyPassword(oldPass, updated.password_hash, updated.salt), false);
 
-  const updatedUser = await findUserByUsernameInsensitive(recoverUser);
-  assert.ok(updatedUser, 'Usuário deve existir após atualização');
-  assert.equal(verifyPassword(newPass, updatedUser.password_hash, updatedUser.salt), true, 'Nova senha deve ser válida');
-  assert.equal(verifyPassword(oldPass, updatedUser.password_hash, updatedUser.salt), false, 'Senha antiga não deve mais funcionar');
-});
-
-// ==============================================================================
-// 10. TESTES DE IDENTIFICAÇÃO E CLASSIFICAÇÃO DE DISPOSITIVOS (ARDUINO & ESP32)
-// ==============================================================================
-test('Classificação e identificação de hardware Arduino e ESP32 por VID/PID', () => {
-  const arduinoUno = classificarDispositivoSerial(
-    { path: 'COM3', vendorId: '2341', productId: '0043', manufacturer: 'Arduino LLC' },
-    'COM3',
-    true
-  );
-  assert.equal(arduinoUno.tipo, 'arduino');
-  assert.equal(arduinoUno.nomeAmigavel, 'Arduino Uno (ATmega328P)');
-  assert.equal(arduinoUno.recomendado, true);
-  assert.equal(arduinoUno.conectado, true);
-
-  const arduinoMega = classificarDispositivoSerial(
-    { path: '/dev/ttyACM0', vendorId: '2341', productId: '0042', manufacturer: 'Arduino LLC' },
-    'COM3',
-    false
-  );
-  assert.equal(arduinoMega.tipo, 'arduino');
-  assert.equal(arduinoMega.nomeAmigavel, 'Arduino Mega 2560');
-
-  const esp32Cp2102 = classificarDispositivoSerial(
-    { path: 'COM4', vendorId: '10c4', productId: 'ea60', manufacturer: 'Silicon Labs' },
-    'COM4',
-    true
-  );
-  assert.equal(esp32Cp2102.tipo, 'esp32');
-  assert.equal(esp32Cp2102.nomeAmigavel, 'ESP32 DevKit v1 (CP2102)');
-  assert.equal(esp32Cp2102.recomendado, true);
-
-  const ch340Dev = classificarDispositivoSerial(
-    { path: '/dev/ttyUSB0', vendorId: '1a86', productId: '7523', manufacturer: 'wch.cn' },
-    'COM1',
-    false
-  );
-  assert.equal(ch340Dev.tipo, 'arduino');
-  assert.equal(ch340Dev.nomeAmigavel, 'Arduino / ESP (Conversor USB CH340)');
-
-  const esp32Native = classificarDispositivoSerial(
-    { path: 'COM5', vendorId: '303a', productId: '1001', manufacturer: 'Espressif' },
-    'COM5',
-    true
-  );
-  assert.equal(esp32Native.tipo, 'esp32');
-  assert.equal(esp32Native.nomeAmigavel, 'ESP32 (USB Nativo / S2 / S3 / C3)');
-});
-
-// ==============================================================================
-// 11. TESTES DE RESILIÊNCIA SERIAL EM AMBIENTES DE CONTAINER / SEM UDEVADM
-// ==============================================================================
-test('scanDevPortsFallback retorna array com segurança sem lançar exceções', () => {
-  const ports = scanDevPortsFallback();
-  assert.ok(Array.isArray(ports), 'Deve retornar um array de portas');
-});
-
-test('listAvailablePorts() executa com resiliência sem lançar spawn udevadm ENOENT', async () => {
-  const ports = await serialService.listAvailablePorts();
-  assert.ok(Array.isArray(ports), 'Deve resolver retornando um array');
-  const status = await serialService.getStatus();
-  assert.ok(Array.isArray(status.dispositivosDisponiveis));
-});
-
-// ==============================================================================
-// 12. TESTES DE SESSÃO PERPÉTUA E EXPORTAÇÃO SUPABASE
-// ==============================================================================
-test('Sessão HMAC é stateless e perpétua, não ejeta usuário após inatividade ou cold restart', () => {
-  const operatorUser = { id: 1, username: 'operador_hidraulico', role: 'operador' };
-  const token = createSession(operatorUser);
-  assert.ok(token, 'Token deve ser gerado');
-
-  const session = validateSession(token);
-  assert.ok(session, 'Sessão deve ser validada com sucesso');
-  assert.equal(session.username, 'operador_hidraulico');
-  assert.equal(session.role, 'operador');
-  assert.equal(session.userId, 1);
-});
-
-test('createBackup exporta snapshot do Supabase sem gravar em disco ou /tmp e sem expor hashes', async () => {
-  await initDatabase();
   const snapshot = await createBackup();
   assert.ok(snapshot.nomeArquivo.endsWith('.json'));
   assert.ok(snapshot.dados.users.length >= 1);
   assert.equal((snapshot.dados.users[0] as any).password_hash, undefined);
   assert.equal((snapshot.dados.users[0] as any).salt, undefined);
-  assert.ok(snapshot.dados.configuracoes.length >= 8);
+  assert.equal(
+    snapshot.dados.configuracoes.some((c) => c.chave === 'device_ingest_token_hash'),
+    false
+  );
 });
 
 // ==============================================================================
-// 13. TESTES DE MODO FALLBACK OFFLINE E SIMULAÇÃO HIDRÁULICA
+// 9. TESTE DE EXIGÊNCIA REAL DO SUPABASE (SEM MODO FALLBACK FICTÍCIO)
 // ==============================================================================
-test('Modo fallback offline ativa em memória quando Supabase está indisponível e mantém sistema operacional', async () => {
+test('initDatabase falha explicitamente quando variáveis do Supabase estão ausentes (zero fallback simulado)', async () => {
   const prevUrl = process.env.SUPABASE_URL;
   const prevKey = process.env.SUPABASE_SECRET_KEY;
   delete process.env.SUPABASE_URL;
@@ -596,24 +581,10 @@ test('Modo fallback offline ativa em memória quando Supabase está indisponíve
 
   try {
     setSupabaseClientForTest(null);
-    const client = await initDatabase();
-    assert.equal(client, null, 'Sem Supabase, initDatabase retorna null em modo fallback');
-    assert.equal(isDatabaseFallbackMode(), true, 'Deve marcar modo fallback ativo');
-
-    const admin = await findUserByUsername('admin');
-    assert.ok(admin, 'Usuário admin deve ser semeado no fallback offline');
-
-    const configs = await getAllConfigs();
-    assert.ok(configs.length >= 8, 'Configurações padrão devem estar disponíveis offline');
-
-    const hist = await getLeiturasPaginated({ page: 1, limit: 10, periodo: 'todos' });
-    assert.ok(hist.itens.length > 0, 'Deve conter leituras fictícias iniciais no modo fallback');
-
-    const sim = simulationService.toggle(true, 'Teste automatizado');
-    assert.equal(sim.ativo, true);
-    const simVaz = simulationService.setScenario('vazamento');
-    assert.equal(simVaz.cenario, 'vazamento');
-    simulationService.stop();
+    await assert.rejects(
+      async () => initDatabase(),
+      /Variável\(is\) de ambiente Supabase não configurada\(s\)/
+    );
   } finally {
     if (prevUrl !== undefined) process.env.SUPABASE_URL = prevUrl;
     if (prevKey !== undefined) process.env.SUPABASE_SECRET_KEY = prevKey;

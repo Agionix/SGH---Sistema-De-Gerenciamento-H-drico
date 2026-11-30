@@ -68,23 +68,25 @@ export function verifyPassword(password: string, hash: string, salt: string): bo
 export function createSession(user: { id: number; username: string; role: string }): string {
   const randomPayload = crypto.randomBytes(32).toString('hex');
   const timestamp = Date.now();
-  const sessionString = `${user.id}:${user.username}:${timestamp}:${randomPayload}`;
-  
+  const safeRole = (user.role || 'operador').replace(/:/g, '');
+  const safeUsername = user.username.replace(/:/g, '');
+  const sessionString = `${user.id}:${safeUsername}:${safeRole}:${timestamp}:${randomPayload}`;
+
   const signature = crypto
     .createHmac('sha256', config.sessionSecret)
     .update(sessionString)
     .digest('hex');
-    
+
   const token = `${Buffer.from(sessionString).toString('base64url')}.${signature}`;
 
   // Sessão contínua: não expira por inatividade nem por limite de tempo
   activeSessions.set(token, {
     userId: user.id,
-    username: user.username,
-    role: user.role,
+    username: safeUsername,
+    role: safeRole,
     expiresAt: Number.MAX_SAFE_INTEGER
   });
-  
+
   return token;
 }
 
@@ -123,11 +125,17 @@ export function validateSession(token: string): SessionData | null {
   // Em ambientes serverless (Vercel) onde instâncias reiniciam, reconstrói os dados
   // de sessão a partir do payload assinado com segurança criptográfica HMAC-SHA256
   try {
-    const [userIdStr, username] = sessionString.split(':');
+    const payloadParts = sessionString.split(':');
+    const userId = parseInt(payloadParts[0], 10);
+    const username = payloadParts[1] || '';
+    const role = payloadParts.length >= 5 ? payloadParts[2] : 'operador';
+    if (!Number.isFinite(userId) || !username) {
+      return null;
+    }
     const reconstructed: SessionData = {
-      userId: parseInt(userIdStr, 10) || 1,
-      username: username || 'operador',
-      role: 'admin',
+      userId,
+      username,
+      role: role || 'operador',
       expiresAt: Number.MAX_SAFE_INTEGER
     };
     activeSessions.set(token, reconstructed);

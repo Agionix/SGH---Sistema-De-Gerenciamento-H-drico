@@ -1,11 +1,36 @@
 /**
  * ==============================================================================
  * SGH — Sistema de Gerenciamento Hidráulico
- * Cliente de API HTTP (Fetch Puro, Comunicação com Hardware Real e Banco de Dados)
+ * Cliente HTTP REST (Wi-Fi + Supabase, Sem Serial e Sem Simulação)
  * ==============================================================================
  */
 
 const API_BASE = '/api';
+
+// Token mantido em memória e opcionalmente sincronizado para suporte a iframes com restrição de cookies 3P
+let inMemorySessionToken = '';
+
+function getAuthToken() {
+  if (inMemorySessionToken) return inMemorySessionToken;
+  try {
+    return sessionStorage.getItem('sgh_session_token') || '';
+  } catch {
+    return '';
+  }
+}
+
+function setAuthToken(token) {
+  inMemorySessionToken = token || '';
+  try {
+    if (token) {
+      sessionStorage.setItem('sgh_session_token', token);
+    } else {
+      sessionStorage.removeItem('sgh_session_token');
+    }
+  } catch {
+    // Ignora se storage não estiver disponível
+  }
+}
 
 export async function request(endpoint, options = {}) {
   const defaultHeaders = {
@@ -13,28 +38,30 @@ export async function request(endpoint, options = {}) {
     'Accept': 'application/json'
   };
 
-  // Garante autenticação segura mesmo dentro de iframes ou navegadores com cookies 3P restritos
-  const savedToken = sessionStorage.getItem('sgh_session_token');
+  const savedToken = getAuthToken();
   if (savedToken) {
     defaultHeaders['Authorization'] = `Bearer ${savedToken}`;
   }
 
-  const config = {
+  const fetchConfig = {
     ...options,
     headers: {
       ...defaultHeaders,
       ...(options.headers || {})
     },
-    credentials: 'include' // Envia e recebe cookies HttpOnly de sessão
+    credentials: 'include'
   };
 
   try {
-    const res = await fetch(`${API_BASE}${endpoint}`, config);
+    const res = await fetch(`${API_BASE}${endpoint}`, fetchConfig);
     const data = await res.json().catch(() => ({}));
 
-    // Se a sessão expirou ou não for autenticado e tentar acessar o dashboard
-    if (res.status === 401 && !window.location.pathname.includes('login.html') && window.location.pathname !== '/') {
-      sessionStorage.removeItem('sgh_session_token');
+    if (
+      res.status === 401 &&
+      !window.location.pathname.includes('login.html') &&
+      window.location.pathname !== '/'
+    ) {
+      setAuthToken('');
       window.location.href = '/login.html';
       return null;
     }
@@ -56,7 +83,7 @@ export async function request(endpoint, options = {}) {
 }
 
 export const SghApi = {
-  // Autenticação e Verificação de Sessão
+  // Autenticação e Sessão
   checkSession: () => request('/sessao', { silent: true }),
 
   login: async (username, password) => {
@@ -65,7 +92,7 @@ export const SghApi = {
       body: JSON.stringify({ username, password })
     });
     if (res && res.sucesso && res.token) {
-      sessionStorage.setItem('sgh_session_token', res.token);
+      setAuthToken(res.token);
     }
     return res;
   },
@@ -76,44 +103,62 @@ export const SghApi = {
       body: JSON.stringify({ username, password, confirmPassword })
     });
     if (res && res.sucesso && res.token) {
-      sessionStorage.setItem('sgh_session_token', res.token);
+      setAuthToken(res.token);
     }
     return res;
   },
 
-  getRecoveryCode: () => request('/recuperar-conta/codigo'),
-
-  recoverAccount: async (username, codeOrPin, newPassword, confirmPassword) => {
+  recoverAccount: async (username, recoveryKey, newPassword, confirmPassword) => {
     const res = await request('/recuperar-conta', {
       method: 'POST',
       body: JSON.stringify({
         username,
-        codigo: codeOrPin,
-        pin: codeOrPin,
-        recoveryKey: codeOrPin,
+        recoveryKey,
         newPassword,
         confirmPassword
       })
     });
     if (res && res.sucesso && res.token) {
-      sessionStorage.setItem('sgh_session_token', res.token);
+      setAuthToken(res.token);
     }
     return res;
   },
 
   logout: async () => {
-    sessionStorage.removeItem('sgh_session_token');
+    setAuthToken('');
     return request('/logout', {
       method: 'POST'
     });
   },
 
-  // Status e Métricas em Tempo Real (Hardware Real)
+  // Configuração Pública Supabase (URL + Anon Key para Realtime)
+  getPublicConfig: () => request('/config/public'),
+
+  // Status e Métricas Reais (Wi-Fi + Supabase)
   getStatus: () => request('/status'),
 
-  // Histórico com Paginação e Filtros
+  // Dispositivos ESP32 Wi-Fi
+  getDispositivos: () => request('/dispositivos'),
+
+  renameDispositivo: (id, nome) =>
+    request(`/dispositivos/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ nome })
+    }),
+
+  deleteDispositivo: (id) =>
+    request(`/dispositivos/${id}`, {
+      method: 'DELETE'
+    }),
+
+  rotateDeviceToken: () =>
+    request('/dispositivos/token', {
+      method: 'POST'
+    }),
+
+  // Histórico Paginado
   getHistory: (page = 1, limit = 15, periodo = 'hoje') =>
-    request(`/historico?page=${page}&limit=${limit}&periodo=${periodo}`),
+    request(`/historico?page=${encodeURIComponent(page)}&limit=${encodeURIComponent(limit)}&periodo=${encodeURIComponent(periodo)}`),
 
   // Alertas
   getAlerts: () => request('/alertas'),
@@ -139,52 +184,10 @@ export const SghApi = {
       body: JSON.stringify(settings)
     }),
 
-  // Portas Seriais e Dispositivos (Arduino & ESP32)
-  getSerialPorts: () => request('/serial/portas'),
-  getDevices: () => request('/serial/dispositivos'),
-  getSerialStatus: () => request('/serial/status'),
-
-  autoDetectDevice: () =>
-    request('/serial/autodetectar', {
-      method: 'POST'
-    }),
-
-  connectSerial: (porta, baudRate = 115200) =>
-    request('/serial/conectar', {
-      method: 'POST',
-      body: JSON.stringify({ porta, baudRate })
-    }),
-
-  disconnectSerial: () =>
-    request('/serial/desconectar', {
-      method: 'POST'
-    }),
-
-  sendTelemetryReading: (payload) =>
-    request('/telemetria/leitura', {
-      method: 'POST',
-      body: JSON.stringify(payload)
-    }),
-
-  // Backup
+  // Backup Supabase
   createBackup: () =>
     request('/backup', {
       method: 'POST'
-    }),
-
-  // Simulação / Fallback (Apresentação sem Hardware)
-  getSimulationStatus: () => request('/simulacao/status'),
-
-  toggleSimulation: (ativo) =>
-    request('/simulacao/toggle', {
-      method: 'POST',
-      body: JSON.stringify(typeof ativo === 'boolean' ? { ativo } : {})
-    }),
-
-  setSimulationScenario: (cenario) =>
-    request('/simulacao/cenario', {
-      method: 'POST',
-      body: JSON.stringify({ cenario })
     }),
 
   // Diagnóstico

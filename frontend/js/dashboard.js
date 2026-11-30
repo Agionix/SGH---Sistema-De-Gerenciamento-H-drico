@@ -1,17 +1,32 @@
 import { SghApi } from './api.js';
-import { webSerial } from './webSerial.js';
+import {
+  initSupabaseClient,
+  isSupabaseRealtimeReady,
+  queryLatestReadingsDirect,
+  subscribeSupabaseRealtime,
+  unsubscribeSupabaseRealtime
+} from './supabaseClient.js';
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 document.addEventListener('DOMContentLoaded', async () => {
-  // Elementos do Cabeçalho e Relógio
+  // Cabeçalho e Relógio
   const clockDisplay = document.getElementById('clockDisplay');
-  const serialStatusDot = document.getElementById('serialStatusDot');
-  const serialStatusText = document.getElementById('serialStatusText');
+  const wifiStatusDot = document.getElementById('wifiStatusDot');
+  const wifiStatusText = document.getElementById('wifiStatusText');
   const userNameBadge = document.getElementById('userNameBadge');
   const btnLogout = document.getElementById('btnLogout');
   const btnBackup = document.getElementById('btnBackup');
   const btnOpenSettings = document.getElementById('btnOpenSettings');
 
-  // Elementos dos Cards
+  // Cards Principais
   const valFlow = document.getElementById('valFlow');
   const badgeFlowStatus = document.getElementById('badgeFlowStatus');
   const flowPulseIndicator = document.getElementById('flowPulseIndicator');
@@ -20,7 +35,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   const valTodayLiters = document.getElementById('valTodayLiters');
   const valTotalCost = document.getElementById('valTotalCost');
   const valTariffApplied = document.getElementById('valTariffApplied');
-  const valSerialPortName = document.getElementById('valSerialPortName');
+  const valWifiDeviceState = document.getElementById('valWifiDeviceState');
   const valSensorHealth = document.getElementById('valSensorHealth');
   const valLastReadingTime = document.getElementById('valLastReadingTime');
 
@@ -42,55 +57,46 @@ document.addEventListener('DOMContentLoaded', async () => {
   const btnPrevPage = document.getElementById('btnPrevPage');
   const btnNextPage = document.getElementById('btnNextPage');
 
-  // Central de Dispositivos Plug & Play (Arduino & ESP32)
+  // Hub Wi-Fi & Supabase
   const deviceAvatarIcon = document.getElementById('deviceAvatarIcon');
   const deviceHubName = document.getElementById('deviceHubName');
   const deviceHubBadge = document.getElementById('deviceHubBadge');
   const deviceHubMeta = document.getElementById('deviceHubMeta');
-  const btnAutoDetect = document.getElementById('btnAutoDetect');
-  const btnToggleSim = document.getElementById('btnToggleSim');
-  const simScenarioSelect = document.getElementById('simScenarioSelect');
-  const btnWebSerialDash = document.getElementById('btnWebSerialDash');
-  const btnOpenFirmwareModal = document.getElementById('btnOpenFirmwareModal');
+  const hubWifiSignal = document.getElementById('hubWifiSignal');
+  const hubLastCommunication = document.getElementById('hubLastCommunication');
+  const hubSupabaseSync = document.getElementById('hubSupabaseSync');
   const deviceChipsContainer = document.getElementById('deviceChipsContainer');
+  const btnRefreshNow = document.getElementById('btnRefreshNow');
+  const btnOpenFirmwareModal = document.getElementById('btnOpenFirmwareModal');
 
-  // Modal de Guia de Firmware e Diagrama de Pinos
+  // Modal Firmware Wi-Fi
   const firmwareModal = document.getElementById('firmwareModal');
   const btnCloseFirmwareModal = document.getElementById('btnCloseFirmwareModal');
   const btnCloseFirmwareGuide = document.getElementById('btnCloseFirmwareGuide');
-  const tabFirmwareArduino = document.getElementById('tabFirmwareArduino');
   const tabFirmwareEsp32 = document.getElementById('tabFirmwareEsp32');
   const tabFirmwareFaq = document.getElementById('tabFirmwareFaq');
-  const firmwarePanelArduino = document.getElementById('firmwarePanelArduino');
   const firmwarePanelEsp32 = document.getElementById('firmwarePanelEsp32');
   const firmwarePanelFaq = document.getElementById('firmwarePanelFaq');
-  const btnCopyArduinoCode = document.getElementById('btnCopyArduinoCode');
   const btnCopyEsp32Code = document.getElementById('btnCopyEsp32Code');
-  const codeArduinoSnippet = document.getElementById('codeArduinoSnippet');
   const codeEsp32Snippet = document.getElementById('codeEsp32Snippet');
 
-  // Modal de Configurações
+  // Modal Configurações
   const settingsModal = document.getElementById('settingsModal');
   const btnCloseSettings = document.getElementById('btnCloseSettings');
   const btnCancelSettings = document.getElementById('btnCancelSettings');
   const settingsForm = document.getElementById('settingsForm');
-  const cfgPerfilHardware = document.getElementById('cfgPerfilHardware');
-  const cfgBaudRate = document.getElementById('cfgBaudRate');
-  const cfgPortaSelect = document.getElementById('cfgPortaSelect');
-  const btnTestPortConnection = document.getElementById('btnTestPortConnection');
-  const portConnectionFeedback = document.getElementById('portConnectionFeedback');
-
-  // Config inputs
   const cfgTarifaM3 = document.getElementById('cfgTarifaM3');
   const cfgCalibracao = document.getElementById('cfgCalibracao');
   const cfgMaxVazao = document.getElementById('cfgMaxVazao');
   const cfgTempoContinuo = document.getElementById('cfgTempoContinuo');
   const cfgHoraInicio = document.getElementById('cfgHoraInicio');
   const cfgHoraFim = document.getElementById('cfgHoraFim');
-  const cfgPortaSerial = document.getElementById('cfgPortaSerial');
+  const cfgOfflineTimeoutSec = document.getElementById('cfgOfflineTimeoutSec');
+  const cfgIntervaloLeituraMs = document.getElementById('cfgIntervaloLeituraMs');
 
-  // Estado da Aplicação
-  let pollingIntervalMs = 1500;
+  // Estado Real da Aplicação (Sem Valores Simulados)
+  let syncIntervalMs = 5000;
+  let offlineTimeoutSec = 15;
   let pollingTimer = null;
   let isChartPaused = false;
   let chartMaxPoints = 30;
@@ -98,36 +104,44 @@ document.addEventListener('DOMContentLoaded', async () => {
   let historyCurrentPage = 1;
   let historyTotalPages = 1;
   let isFetchingStatus = false;
-  let consecutiveNetworkFailures = 0;
-  let browserOfflineSimActive = false;
-  let browserOfflineTick = 0;
-  let browserOfflineTotalLiters = 128.4;
-  let browserOfflineTodayLiters = 12.6;
-  let browserOfflineTariff = 4.50;
-  let lastKnownActiveAlerts = 0;
+  let realtimeStatusLabel = 'Conectando...';
+  let latestStatusSnapshot = null;
 
   // ============================================================================
-  // 1. RELÓGIO DIGITAL
+  // 1. RELÓGIO DIGITAL & MONITOR DE TIMEOUT OFFLINE EM TEMPO REAL
   // ============================================================================
-  function updateClock() {
+  function updateClockAndFreshness() {
     const now = new Date();
     if (clockDisplay) {
       clockDisplay.textContent = now.toLocaleTimeString('pt-BR');
     }
+
+    if (latestStatusSnapshot && latestStatusSnapshot.ultima_comunicacao_em) {
+      const lastMs = Date.parse(latestStatusSnapshot.ultima_comunicacao_em);
+      if (!Number.isNaN(lastMs)) {
+        const diffSec = Math.max(0, Math.floor((Date.now() - lastMs) / 1000));
+        const shouldBeConnected = diffSec <= offlineTimeoutSec;
+        if (latestStatusSnapshot.esp32_conectado && !shouldBeConnected) {
+          latestStatusSnapshot.esp32_conectado = false;
+          latestStatusSnapshot.conexao_wifi = 'desconectado';
+          latestStatusSnapshot.sensor_saude = 'desconectado';
+          latestStatusSnapshot.vazao_lmin = 0;
+          applyStatusToUi(latestStatusSnapshot, false);
+        } else if (hubLastCommunication) {
+          const dtStr = new Date(lastMs).toLocaleString('pt-BR');
+          hubLastCommunication.textContent = `${dtStr} (há ${diffSec}s)`;
+        }
+      }
+    }
   }
-  setInterval(updateClock, 1000);
-  updateClock();
+  setInterval(updateClockAndFreshness, 1000);
+  updateClockAndFreshness();
 
   // ============================================================================
-  // 2. INICIALIZAÇÃO DO GRÁFICO (CHART.JS LOCAL)
+  // 2. GRÁFICO CHART.JS LOCAL
   // ============================================================================
   function initChart() {
-    if (typeof window.Chart === 'undefined') {
-      console.error('Chart.js local não carregado.');
-      return;
-    }
-
-    if (!flowChartCanvas) return;
+    if (typeof window.Chart === 'undefined' || !flowChartCanvas) return;
     const ctx = flowChartCanvas.getContext('2d');
     if (!ctx) return;
 
@@ -136,7 +150,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     const tickColor = isDark ? '#94a3b8' : '#64748b';
     const lineColor = isDark ? '#38bdf8' : '#0f172a';
 
-    // Preenchimento sutil e elegante sob a curva
     const gradient = ctx.createLinearGradient(0, 0, 0, 280);
     if (isDark) {
       gradient.addColorStop(0, 'rgba(56, 189, 248, 0.12)');
@@ -150,31 +163,28 @@ document.addEventListener('DOMContentLoaded', async () => {
       type: 'line',
       data: {
         labels: [],
-        datasets: [{
-          label: 'Vazão Instantânea (L/min)',
-          data: [],
-          borderColor: lineColor,
-          backgroundColor: gradient,
-          borderWidth: 2,
-          tension: 0.25,
-          fill: true,
-          pointRadius: 2,
-          pointHoverRadius: 4,
-          pointBackgroundColor: lineColor
-        }]
+        datasets: [
+          {
+            label: 'Vazão Instantânea (L/min)',
+            data: [],
+            borderColor: lineColor,
+            backgroundColor: gradient,
+            borderWidth: 2,
+            tension: 0.25,
+            fill: true,
+            pointRadius: 2,
+            pointHoverRadius: 4,
+            pointBackgroundColor: lineColor
+          }
+        ]
       },
       options: {
         responsive: true,
         maintainAspectRatio: false,
-        animation: {
-          duration: 200
-        },
+        animation: { duration: 200 },
         scales: {
           x: {
-            grid: {
-              color: gridColor,
-              drawBorder: false
-            },
+            grid: { color: gridColor, drawBorder: false },
             ticks: {
               color: tickColor,
               maxTicksLimit: 8,
@@ -184,23 +194,16 @@ document.addEventListener('DOMContentLoaded', async () => {
           y: {
             beginAtZero: true,
             suggestedMax: 15,
-            grid: {
-              color: gridColor,
-              drawBorder: false
-            },
+            grid: { color: gridColor, drawBorder: false },
             ticks: {
               color: tickColor,
               font: { family: 'ui-monospace, monospace', size: 11 },
-              callback: function(val) {
-                return val + ' L/m';
-              }
+              callback: (val) => `${val} L/m`
             }
           }
         },
         plugins: {
-          legend: {
-            display: false
-          },
+          legend: { display: false },
           tooltip: {
             backgroundColor: '#0f172a',
             titleColor: '#94a3b8',
@@ -210,9 +213,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             padding: 8,
             boxPadding: 4,
             callbacks: {
-              label: function(context) {
-                return 'Vazão: ' + Number(context.raw).toFixed(2) + ' L/min';
-              }
+              label: (context) => `Vazão: ${Number(context.raw).toFixed(2)} L/min`
             }
           }
         }
@@ -242,11 +243,11 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     chartInstance.data.datasets[0].borderColor = lineColor;
     chartInstance.data.datasets[0].pointBackgroundColor = lineColor;
-    if (chartInstance.options.scales && chartInstance.options.scales.x) {
+    if (chartInstance.options.scales?.x) {
       chartInstance.options.scales.x.grid.color = gridColor;
       chartInstance.options.scales.x.ticks.color = tickColor;
     }
-    if (chartInstance.options.scales && chartInstance.options.scales.y) {
+    if (chartInstance.options.scales?.y) {
       chartInstance.options.scales.y.grid.color = gridColor;
       chartInstance.options.scales.y.ticks.color = tickColor;
     }
@@ -255,13 +256,12 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   window.addEventListener('sgh:themechange', updateChartTheme);
 
-  // Janelas de tempo do gráfico
-  windowButtons.forEach(btn => {
+  windowButtons.forEach((btn) => {
     btn.addEventListener('click', () => {
-      windowButtons.forEach(b => b.classList.remove('active'));
+      windowButtons.forEach((b) => b.classList.remove('active'));
       btn.classList.add('active');
       const seconds = parseInt(btn.getAttribute('data-window') || '30', 10);
-      chartMaxPoints = Math.max(15, Math.round(seconds / (pollingIntervalMs / 1000)));
+      chartMaxPoints = Math.max(15, Math.round(seconds / 2));
 
       if (chartInstance && chartInstance.data.labels.length > chartMaxPoints) {
         chartInstance.data.labels = chartInstance.data.labels.slice(-chartMaxPoints);
@@ -271,7 +271,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
   });
 
-  // Pausar / Retomar Gráfico
   btnPauseChart?.addEventListener('click', () => {
     isChartPaused = !isChartPaused;
     btnPauseChart.textContent = isChartPaused ? 'Retomar Fluxo' : 'Pausar Fluxo';
@@ -292,234 +291,74 @@ document.addEventListener('DOMContentLoaded', async () => {
     chartInstance.update('none');
   }
 
-  // ============================================================================
-  // 3. POLLING E ATUALIZAÇÃO EM TEMPO REAL
-  // ============================================================================
-  function applyStatusToUi(d) {
-    // Usuário autenticado
-    if (d.usuario_conectado && userNameBadge) {
-      userNameBadge.textContent = d.usuario_conectado;
-    }
-
-    // Atualiza referências para eventual fallback offline no navegador
-    if (!d._localFallback) {
-      browserOfflineTotalLiters = Number(d.consumo_total_litros) || browserOfflineTotalLiters;
-      browserOfflineTodayLiters = Number(d.consumo_hoje_litros) || browserOfflineTodayLiters;
-      browserOfflineTariff = Number(d.tarifa_aplicada_m3) || browserOfflineTariff;
-      lastKnownActiveAlerts = Number(d.alertas_ativos_count) || 0;
-    }
-
-    // Card 1: Vazão
-    if (valFlow) valFlow.textContent = Number(d.vazao_lmin || 0).toFixed(2);
-    updateFlowBadge(Number(d.vazao_lmin || 0), d.status_badge);
-
-    // Card 2: Consumo
-    if (valTotalLiters) {
-      valTotalLiters.textContent = Number(d.consumo_total_litros || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-    }
-    if (valTotalM3) {
-      valTotalM3.textContent = Number(d.consumo_total_m3 || 0).toFixed(4) + ' m³';
-    }
-    if (valTodayLiters) {
-      valTodayLiters.textContent = Number(d.consumo_hoje_litros || 0).toFixed(1) + ' L';
-    }
-
-    // Card 3: Financeiro
-    if (valTotalCost) {
-      valTotalCost.textContent = Number(d.custo_total_reais || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-    }
-    if (valTariffApplied) {
-      valTariffApplied.textContent = 'R$ ' + Number(d.tarifa_aplicada_m3 || 4.50).toFixed(2).replace('.', ',') + ' / m³';
-    }
-
-    // Card 4: Estado do Sistema e Dispositivo Identificado
-    if (valSerialPortName) {
-      if (d.dispositivo_nome) {
-        valSerialPortName.textContent = `${d.dispositivo_nome} (${d.porta_ativa || 'USB'})`;
-      } else {
-        valSerialPortName.textContent = d.porta_ativa || 'USB';
-      }
-    }
-    if (valSensorHealth) {
-      valSensorHealth.textContent = d.sensor_saude === 'normal' ? 'Operacional' : (d.sensor_saude === 'atencao' ? 'Atenção' : 'Desconectado');
-      valSensorHealth.style.color = d.sensor_saude === 'normal' ? 'var(--success)' : (d.sensor_saude === 'atencao' ? 'var(--warning)' : 'var(--danger)');
-    }
-
-    if (d.ultima_leitura && valLastReadingTime) {
-      const dateObj = new Date(d.ultima_leitura);
-      valLastReadingTime.textContent = dateObj.toLocaleTimeString('pt-BR');
-    }
-
-    const isSimulated = Boolean(d.simulacao_ativa || d.dispositivo_tipo === 'simulado' || d._localFallback);
-
-    // Atualiza controles de simulação
-    if (btnToggleSim && !d._localFallback) {
-      btnToggleSim.classList.toggle('active', Boolean(d.simulacao_ativa));
-      btnToggleSim.textContent = d.simulacao_ativa ? 'Parar Simulação' : 'Simulação (Demo)';
-    }
-    if (simScenarioSelect && d.simulacao_cenario && document.activeElement !== simScenarioSelect) {
-      simScenarioSelect.value = d.simulacao_cenario;
-    }
-
-    // Central de Dispositivos (Plug & Play Arduino & ESP32 / Simulação)
-    if (deviceHubName) {
-      deviceHubName.textContent = d.dispositivo_nome || 'Microcontrolador USB';
-    }
-
-    if (deviceHubBadge) {
-      if (d._localFallback) {
-        deviceHubBadge.textContent = 'Offline • Simulação Local';
-        deviceHubBadge.className = 'state-badge badge-warning';
-      } else if (isSimulated) {
-        deviceHubBadge.textContent = d.modo_fallback_db ? 'Fallback Offline (Simulado)' : 'Modo Simulação Ativo';
-        deviceHubBadge.className = 'state-badge badge-info';
-      } else if (d.conexao_serial === 'conectado') {
-        deviceHubBadge.textContent = 'Conectado & Transmitindo';
-        deviceHubBadge.className = 'state-badge badge-normal';
-      } else {
-        deviceHubBadge.textContent = 'Desconectado';
-        deviceHubBadge.className = 'state-badge badge-danger';
-      }
-    }
-
-    if (deviceAvatarIcon) {
-      if (d.conexao_serial === 'conectado') {
-        if (d.dispositivo_tipo === 'arduino') {
-          deviceAvatarIcon.className = 'device-avatar-icon arduino';
-        } else {
-          deviceAvatarIcon.className = 'device-avatar-icon esp32';
-        }
-      } else {
-        deviceAvatarIcon.className = 'device-avatar-icon disconnected';
-      }
-    }
-
-    if (deviceHubMeta) {
-      if (d._localFallback) {
-        deviceHubMeta.textContent = 'Sem conexão com internet/servidor. Exibindo dados simulados localmente para manter o painel operacional.';
-      } else if (isSimulated) {
-        deviceHubMeta.textContent = d.modo_fallback_db
-          ? `Banco Supabase offline — usando memória local e simulador (${d.simulacao_cenario || 'normal'}).`
-          : `Simulador Hidráulico ativo (cenário: ${d.simulacao_cenario || 'normal'}). Conecte um ESP32/Arduino para assumir leitura real.`;
-      } else if (d.conexao_serial === 'conectado') {
-        deviceHubMeta.textContent = `Porta: ${d.porta_ativa} • Taxa: ${d.taxa_transmissao || 115200} bps • Sensor YF-S201 Ativo (7.5 pulsos/L)`;
-      } else {
-        deviceHubMeta.textContent = 'Nenhum Arduino ou ESP32 conectado. Conecte o cabo USB, envie via Wi-Fi ou clique em "Simulação (Demo)".';
-      }
-    }
-
-    // Status Pill do Header
-    if (serialStatusDot && serialStatusText) {
-      if (d._localFallback) {
-        serialStatusDot.className = 'status-dot connected';
-        serialStatusText.textContent = 'Simulação Offline (Local)';
-      } else if (isSimulated) {
-        serialStatusDot.className = 'status-dot connected';
-        serialStatusText.textContent = d.modo_fallback_db ? 'Fallback Offline (Simulado)' : 'Modo Simulação';
-      } else if (d.conexao_serial === 'conectado') {
-        serialStatusDot.className = 'status-dot connected';
-        const devLabel = d.dispositivo_tipo === 'arduino' ? 'Arduino' : (d.dispositivo_tipo === 'esp32' ? 'ESP32' : 'Hardware');
-        serialStatusText.textContent = `${devLabel} Conectado (${d.porta_ativa || 'USB'})`;
-      } else {
-        serialStatusDot.className = 'status-dot disconnected';
-        serialStatusText.textContent = 'Microcontrolador Desconectado';
-      }
-    }
-
-    // Adiciona ponto no gráfico
-    const nowTimeStr = new Date().toLocaleTimeString('pt-BR');
-    addChartPoint(nowTimeStr, Number(d.vazao_lmin || 0));
-
-    // Atualiza badge de contagem de alertas
-    if (badgeActiveAlertsCount) {
-      const count = Number(d.alertas_ativos_count || 0);
-      badgeActiveAlertsCount.textContent = count + ' Ativos';
-      badgeActiveAlertsCount.className = count > 0 ? 'state-badge badge-danger' : 'state-badge badge-normal';
-    }
-  }
-
-  function runBrowserOfflineFallbackStep() {
-    browserOfflineTick += 1;
-    const scenario = simScenarioSelect ? simScenarioSelect.value : 'normal';
-    let flow = 4.5;
-    if (scenario === 'repouso') flow = 0;
-    else if (scenario === 'pico') flow = 21.0 + Math.sin(browserOfflineTick * 0.6) * 2.5;
-    else if (scenario === 'vazamento') flow = 34.8 + Math.sin(browserOfflineTick * 0.7) * 2.0;
-    else flow = (browserOfflineTick % 14 >= 11) ? 0 : Math.max(1.2, 4.6 + Math.sin(browserOfflineTick * 0.5) * 2.2);
-
-    flow = Number(flow.toFixed(2));
-    const incLiters = (flow / 60) * (pollingIntervalMs / 1000);
-    browserOfflineTotalLiters = Number((browserOfflineTotalLiters + incLiters).toFixed(2));
-    browserOfflineTodayLiters = Number((browserOfflineTodayLiters + incLiters).toFixed(2));
-
-    const totalM3 = Number((browserOfflineTotalLiters / 1000).toFixed(4));
-    const totalCost = Number((totalM3 * browserOfflineTariff).toFixed(2));
-    const todayM3 = Number((browserOfflineTodayLiters / 1000).toFixed(4));
-    const todayCost = Number((todayM3 * browserOfflineTariff).toFixed(2));
-
-    applyStatusToUi({
-      _localFallback: true,
-      vazao_lmin: flow,
-      consumo_total_litros: browserOfflineTotalLiters,
-      consumo_total_m3: totalM3,
-      custo_total_reais: totalCost,
-      consumo_hoje_litros: browserOfflineTodayLiters,
-      consumo_hoje_m3: todayM3,
-      custo_hoje_reais: todayCost,
-      tarifa_aplicada_m3: browserOfflineTariff,
-      conexao_serial: 'conectado',
-      porta_ativa: 'LOCAL-DEMO',
-      ultima_leitura: new Date().toISOString(),
-      sensor_saude: 'normal',
-      status_badge: flow > 30 ? 'Atenção' : (flow > 25 ? 'Fluxo Elevado' : 'Normal'),
-      alertas_ativos_count: flow > 30 ? Math.max(1, lastKnownActiveAlerts) : lastKnownActiveAlerts,
-      dispositivo_nome: 'Simulação Local (Sem Internet)',
-      dispositivo_tipo: 'simulado',
-      simulacao_ativa: true,
-      simulacao_cenario: scenario
-    });
-  }
-
-  async function fetchStatus() {
-    if (isFetchingStatus) return;
-    isFetchingStatus = true;
-
+  async function seedInitialChartFromSupabase() {
+    if (!chartInstance) return;
     try {
-      const response = await SghApi.getStatus();
-      if (!response || !response.sucesso) return;
-
-      if (browserOfflineSimActive) {
-        browserOfflineSimActive = false;
-        showToast('Conexão com o servidor restabelecida!', 'success');
+      let rows = null;
+      if (isSupabaseRealtimeReady()) {
+        rows = await queryLatestReadingsDirect(chartMaxPoints);
+      } else {
+        const res = await SghApi.getHistory(1, Math.min(30, chartMaxPoints), 'todos');
+        rows = res?.dados?.itens || [];
       }
-      consecutiveNetworkFailures = 0;
 
-      applyStatusToUi(response.dados);
+      if (!rows || rows.length === 0) return;
+
+      const ordered = [...rows].reverse();
+      chartInstance.data.labels = ordered.map((r) => new Date(r.timestamp).toLocaleTimeString('pt-BR'));
+      chartInstance.data.datasets[0].data = ordered.map((r) => Number(r.vazao_lmin || 0));
+      chartInstance.update();
     } catch (err) {
-      consecutiveNetworkFailures += 1;
-      console.warn('Erro ao atualizar status:', err);
-      if (consecutiveNetworkFailures >= 2 || navigator.onLine === false) {
-        if (!browserOfflineSimActive) {
-          browserOfflineSimActive = true;
-          showToast('Conexão offline detectada. Ativando simulação local no navegador.', 'warning');
-        }
-        runBrowserOfflineFallbackStep();
-      } else if (serialStatusDot && serialStatusText) {
-        serialStatusDot.className = 'status-dot disconnected';
-        serialStatusText.textContent = 'Reconectando...';
-      }
-    } finally {
-      isFetchingStatus = false;
+      console.warn('Falha ao carregar série inicial do gráfico:', err);
     }
   }
 
-  function updateFlowBadge(flow, statusText) {
+  // ============================================================================
+  // 3. ATUALIZAÇÃO DE INTERFACE COM DADOS REAIS DO SUPABASE
+  // ============================================================================
+  function renderDeviceChips(devices) {
+    if (!deviceChipsContainer) return;
+
+    if (!Array.isArray(devices) || devices.length === 0) {
+      deviceChipsContainer.innerHTML =
+        '<span style="color: var(--text-dim); font-size: 0.75rem;">Nenhum ESP32 Wi-Fi registrado no Supabase ainda.</span>';
+      return;
+    }
+
+    deviceChipsContainer.innerHTML = '';
+    for (const dev of devices) {
+      const chip = document.createElement('a');
+      chip.href = '/dispositivos.html';
+      chip.className = `device-chip ${dev.conectado ? 'active' : ''}`;
+      chip.title = `MAC: ${dev.device_id} | SSID: ${dev.ssid_wifi || '--'} | IP: ${dev.ip_local || '--'}`;
+
+      const nameStrong = document.createElement('strong');
+      nameStrong.textContent = dev.nome || dev.device_id;
+
+      const macSpan = document.createElement('span');
+      macSpan.style.fontFamily = 'var(--font-mono)';
+      macSpan.style.fontSize = '0.7rem';
+      macSpan.style.color = 'var(--text-muted)';
+      macSpan.textContent = dev.device_id;
+
+      const stateSpan = document.createElement('span');
+      stateSpan.style.fontSize = '0.7rem';
+      stateSpan.style.fontWeight = '600';
+      stateSpan.style.color = dev.conectado ? 'var(--success)' : 'var(--danger)';
+      stateSpan.textContent = dev.conectado ? '● Online' : '● Offline';
+
+      chip.append(nameStrong, macSpan, stateSpan);
+      deviceChipsContainer.appendChild(chip);
+    }
+  }
+
+  function updateFlowBadge(flow, connected) {
     if (!badgeFlowStatus || !flowPulseIndicator) return;
 
-    if (statusText === 'Sensor desconectado') {
+    if (!connected) {
       badgeFlowStatus.className = 'state-badge badge-danger';
       badgeFlowStatus.textContent = 'Desconectado';
-      flowPulseIndicator.textContent = 'Sem sinal';
+      flowPulseIndicator.textContent = 'Sem comunicação Wi-Fi';
       flowPulseIndicator.style.color = 'var(--danger)';
     } else if (flow > 30) {
       badgeFlowStatus.className = 'state-badge badge-danger';
@@ -544,13 +383,194 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
 
-  function startPolling() {
-    fetchStatus();
-    pollingTimer = setInterval(fetchStatus, pollingIntervalMs);
+  function applyStatusToUi(d, appendChart = true) {
+    latestStatusSnapshot = d;
+
+    if (d.usuario_conectado && userNameBadge) {
+      userNameBadge.textContent = d.usuario_conectado;
+    }
+
+    const connected = Boolean(d.esp32_conectado || d.conexao_wifi === 'conectado');
+    const flow = Number(d.vazao_lmin || 0);
+
+    // Card 1: Vazão
+    if (valFlow) valFlow.textContent = flow.toFixed(2);
+    updateFlowBadge(flow, connected);
+
+    // Card 2: Consumo
+    if (valTotalLiters) {
+      valTotalLiters.textContent = Number(d.consumo_total_litros || 0).toLocaleString('pt-BR', {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2
+      });
+    }
+    if (valTotalM3) {
+      valTotalM3.textContent = `${Number(d.consumo_total_m3 || 0).toFixed(4)} m³`;
+    }
+    if (valTodayLiters) {
+      valTodayLiters.textContent = `${Number(d.consumo_hoje_litros || 0).toFixed(1)} L`;
+    }
+
+    // Card 3: Financeiro
+    if (valTotalCost) {
+      valTotalCost.textContent = Number(d.custo_total_reais || 0).toLocaleString('pt-BR', {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2
+      });
+    }
+    if (valTariffApplied) {
+      const tariff = Number(d.tarifa_aplicada_m3);
+      valTariffApplied.textContent = Number.isFinite(tariff)
+        ? `R$ ${tariff.toFixed(2).replace('.', ',')} / m³`
+        : '--';
+    }
+
+    // Card 4: Estado Wi-Fi & Supabase
+    if (valWifiDeviceState) {
+      if (connected) {
+        valWifiDeviceState.textContent = d.dispositivo_nome || d.device_id || 'ESP32 Online';
+      } else if (d.dispositivo_nome || d.device_id) {
+        valWifiDeviceState.textContent = `${d.dispositivo_nome || d.device_id} (Offline)`;
+      } else {
+        valWifiDeviceState.textContent = 'Sem ESP32 Wi-Fi';
+      }
+    }
+
+    if (valSensorHealth) {
+      valSensorHealth.textContent =
+        d.sensor_saude === 'normal'
+          ? 'Operacional'
+          : d.sensor_saude === 'atencao'
+            ? 'Atenção'
+            : 'Desconectado';
+      valSensorHealth.style.color =
+        d.sensor_saude === 'normal'
+          ? 'var(--success)'
+          : d.sensor_saude === 'atencao'
+            ? 'var(--warning)'
+            : 'var(--danger)';
+    }
+
+    if (valLastReadingTime) {
+      valLastReadingTime.textContent = d.ultima_comunicacao_em
+        ? new Date(d.ultima_comunicacao_em).toLocaleTimeString('pt-BR')
+        : '--:--:--';
+    }
+
+    // Hub Wi-Fi & Supabase
+    if (deviceHubName) {
+      deviceHubName.textContent = d.dispositivo_nome || (d.device_id ? `ESP32 (${d.device_id})` : 'Aguardando ESP32 Wi-Fi');
+    }
+
+    if (deviceHubBadge) {
+      if (connected) {
+        deviceHubBadge.textContent = 'ESP32 Conectado (Wi-Fi)';
+        deviceHubBadge.className = 'state-badge badge-normal';
+      } else {
+        deviceHubBadge.textContent = 'ESP32 Desconectado';
+        deviceHubBadge.className = 'state-badge badge-danger';
+      }
+    }
+
+    if (deviceAvatarIcon) {
+      deviceAvatarIcon.className = connected ? 'device-avatar-icon esp32' : 'device-avatar-icon disconnected';
+    }
+
+    if (deviceHubMeta) {
+      if (connected) {
+        const parts = [];
+        if (d.device_id) parts.push(`ID: ${d.device_id}`);
+        if (d.ssid_wifi) parts.push(`Rede: ${d.ssid_wifi}`);
+        if (d.ip_local) parts.push(`IP: ${d.ip_local}`);
+        if (d.firmware_versao) parts.push(`FW: ${d.firmware_versao}`);
+        deviceHubMeta.textContent = parts.join(' • ') || 'ESP32 conectado via Wi-Fi enviando telemetria ao Supabase.';
+      } else if (d.device_id) {
+        deviceHubMeta.textContent = `Dispositivo ${d.device_id} sem comunicação recente dentro do limite de ${offlineTimeoutSec}s.`;
+      } else {
+        deviceHubMeta.textContent = 'Configure seu ESP32 com credenciais Wi-Fi e envie leituras para o Supabase.';
+      }
+    }
+
+    if (hubWifiSignal) {
+      if (d.ssid_wifi || d.rssi_dbm !== null && d.rssi_dbm !== undefined) {
+        const rssiPart = d.rssi_dbm !== null && d.rssi_dbm !== undefined ? ` (${d.rssi_dbm} dBm)` : '';
+        const ipPart = d.ip_local ? ` • ${d.ip_local}` : '';
+        hubWifiSignal.textContent = `${d.ssid_wifi || 'Wi-Fi'}${rssiPart}${ipPart}`;
+      } else {
+        hubWifiSignal.textContent = connected ? 'Conectado' : 'Sem sinal';
+      }
+    }
+
+    if (hubLastCommunication) {
+      if (d.ultima_comunicacao_em) {
+        const lastMs = Date.parse(d.ultima_comunicacao_em);
+        const diffSec = Number.isNaN(lastMs) ? 0 : Math.max(0, Math.floor((Date.now() - lastMs) / 1000));
+        hubLastCommunication.textContent = `${new Date(d.ultima_comunicacao_em).toLocaleString('pt-BR')} (há ${diffSec}s)`;
+      } else {
+        hubLastCommunication.textContent = 'Nenhuma comunicação recebida';
+      }
+    }
+
+    if (hubSupabaseSync) {
+      hubSupabaseSync.textContent = realtimeStatusLabel;
+      hubSupabaseSync.style.color = realtimeStatusLabel.includes('Erro') ? 'var(--danger)' : 'var(--success)';
+    }
+
+    // Status Pill do Header
+    if (wifiStatusDot && wifiStatusText) {
+      if (connected) {
+        wifiStatusDot.className = 'status-dot connected';
+        const ssidSuffix = d.ssid_wifi ? ` (${d.ssid_wifi})` : '';
+        wifiStatusText.textContent = `ESP32 Wi-Fi Online${ssidSuffix}`;
+      } else {
+        wifiStatusDot.className = 'status-dot disconnected';
+        wifiStatusText.textContent = 'ESP32 Desconectado';
+      }
+    }
+
+    renderDeviceChips(d.dispositivos || []);
+
+    if (badgeActiveAlertsCount) {
+      const count = Number(d.alertas_ativos_count || 0);
+      badgeActiveAlertsCount.textContent = `${count} Ativos`;
+      badgeActiveAlertsCount.className = count > 0 ? 'state-badge badge-danger' : 'state-badge badge-normal';
+    }
+
+    if (appendChart && d.ultima_comunicacao_em) {
+      addChartPoint(new Date(d.ultima_comunicacao_em).toLocaleTimeString('pt-BR'), flow);
+    }
   }
 
+  async function fetchStatus(appendChart = false) {
+    if (isFetchingStatus) return;
+    isFetchingStatus = true;
+
+    try {
+      const response = await SghApi.getStatus();
+      if (!response || !response.sucesso) return;
+      applyStatusToUi(response.dados, appendChart);
+    } catch (err) {
+      console.warn('Erro ao sincronizar status com o Supabase:', err);
+      if (wifiStatusDot && wifiStatusText) {
+        wifiStatusDot.className = 'status-dot disconnected';
+        wifiStatusText.textContent = 'Erro de Sincronização';
+      }
+      if (hubSupabaseSync) {
+        hubSupabaseSync.textContent = 'Falha na consulta ao Supabase';
+        hubSupabaseSync.style.color = 'var(--danger)';
+      }
+    } finally {
+      isFetchingStatus = false;
+    }
+  }
+
+  btnRefreshNow?.addEventListener('click', async () => {
+    await Promise.all([fetchStatus(false), loadAlerts(), loadHistory(historyCurrentPage)]);
+    showToast('Dados sincronizados com o Supabase.', 'success');
+  });
+
   // ============================================================================
-  // 4. CENTRAL DE ALERTAS (ZERO-SLOP: APENAS EVENTOS REAIS DA REDE)
+  // 4. CENTRAL DE ALERTAS (DADOS REAIS DO SUPABASE)
   // ============================================================================
   async function loadAlerts() {
     if (!alertsContainer) return;
@@ -567,7 +587,7 @@ document.addEventListener('DOMContentLoaded', async () => {
               <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path>
               <polyline points="22 4 12 14.01 9 11.01"></polyline>
             </svg>
-            <span style="color: #94a3b8; font-weight: 500;">Nenhum alerta ativo. Sistema hidráulico em operação normal.</span>
+            <span style="color: var(--text-muted); font-weight: 500;">Nenhum alerta ativo. Sistema hidráulico operando normalmente.</span>
           </div>
         `;
         return;
@@ -575,35 +595,40 @@ document.addEventListener('DOMContentLoaded', async () => {
 
       if (btnResolveAllAlerts) btnResolveAllAlerts.style.display = 'inline-block';
 
-      alertsContainer.innerHTML = ativos.map(function(a) {
-        const timeStr = new Date(a.timestamp).toLocaleString('pt-BR');
-        return `
-          <div class="alert-item ${a.severidade}">
-            <div class="alert-item-header">
-              <span class="alert-item-title">[${a.severidade.toUpperCase()}] ${a.tipo.replace(/_/g, ' ')}</span>
-              <span class="alert-item-time">${timeStr}</span>
+      alertsContainer.innerHTML = ativos
+        .map((a) => {
+          const timeStr = new Date(a.timestamp).toLocaleString('pt-BR');
+          const sev = ['critica', 'alta', 'media', 'baixa'].includes(a.severidade) ? a.severidade : 'alta';
+          const tipoLabel = escapeHtml(String(a.tipo || '').replace(/_/g, ' '));
+          const descLabel = escapeHtml(a.descricao);
+          const idNum = parseInt(a.id, 10);
+          return `
+            <div class="alert-item ${sev}">
+              <div class="alert-item-header">
+                <span class="alert-item-title">[${escapeHtml(sev.toUpperCase())}] ${tipoLabel}</span>
+                <span class="alert-item-time">${escapeHtml(timeStr)}</span>
+              </div>
+              <p class="alert-item-desc">${descLabel}</p>
+              <div class="alert-actions-row">
+                <button class="btn-secondary btn-resolve-alert" data-id="${idNum}" style="font-size: 0.75rem; padding: 0.25rem 0.6rem;">
+                  Resolver & Finalizar
+                </button>
+              </div>
             </div>
-            <p class="alert-item-desc">${a.descricao}</p>
-            <div class="alert-actions-row">
-              <button class="btn-secondary btn-resolve-alert" data-id="${a.id}" style="font-size: 0.75rem; padding: 0.25rem 0.6rem;">
-                Resolver & Finalizar
-              </button>
-            </div>
-          </div>
-        `;
-      }).join('');
+          `;
+        })
+        .join('');
 
-      document.querySelectorAll('.btn-resolve-alert').forEach(btn => {
+      alertsContainer.querySelectorAll('.btn-resolve-alert').forEach((btn) => {
         btn.addEventListener('click', async (e) => {
           const id = e.currentTarget.getAttribute('data-id');
           if (id) {
             await SghApi.acknowledgeAlert(parseInt(id, 10), 'resolvido');
-            loadAlerts();
-            fetchStatus();
+            await loadAlerts();
+            await fetchStatus(false);
           }
         });
       });
-
     } catch (err) {
       console.warn('Erro ao carregar alertas:', err);
     }
@@ -615,7 +640,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       await SghApi.clearAllAlerts(false);
       showToast('Todos os alertas foram marcados como resolvidos.', 'success');
       await loadAlerts();
-      await fetchStatus();
+      await fetchStatus(false);
     } catch {
       showToast('Erro ao resolver alertas.', 'danger');
     } finally {
@@ -648,24 +673,24 @@ document.addEventListener('DOMContentLoaded', async () => {
           </tr>
         `;
       } else {
-        historyTableBody.innerHTML = itens.map(function(item) {
-          const time = new Date(item.timestamp).toLocaleTimeString('pt-BR');
-          const date = new Date(item.timestamp).toLocaleDateString('pt-BR');
-          const origemRaw = String(item.origem || 'real').toLowerCase();
-          const origemLabel = origemRaw.toUpperCase();
-          const isSim = origemRaw === 'simulado';
-          const badgeClass = isSim ? 'badge-info' : 'badge-normal';
-          return `
-            <tr>
-              <td><strong>${time}</strong> <span style="color: var(--text-dim); font-size: 0.75rem;">${date}</span></td>
-              <td>${Number(item.vazao_lmin).toFixed(2)}</td>
-              <td>+${Number(item.litros_incrementais).toFixed(3)} L</td>
-              <td>${Number(item.m3_acumulados).toFixed(4)} m³</td>
-              <td>R$ ${Number(item.custo_estimado).toFixed(2).replace('.', ',')}</td>
-              <td><span class="state-badge ${badgeClass}">${origemLabel}</span></td>
-            </tr>
-          `;
-        }).join('');
+        historyTableBody.innerHTML = itens
+          .map((item) => {
+            const dt = new Date(item.timestamp);
+            const time = dt.toLocaleTimeString('pt-BR');
+            const date = dt.toLocaleDateString('pt-BR');
+            const origemLabel = escapeHtml(String(item.origem || 'esp32_wifi').toUpperCase());
+            return `
+              <tr>
+                <td><strong>${escapeHtml(time)}</strong> <span style="color: var(--text-dim); font-size: 0.75rem;">${escapeHtml(date)}</span></td>
+                <td>${Number(item.vazao_lmin).toFixed(2)}</td>
+                <td>+${Number(item.litros_incrementais).toFixed(3)} L</td>
+                <td>${Number(item.m3_acumulados).toFixed(4)} m³</td>
+                <td>R$ ${Number(item.custo_estimado).toFixed(2).replace('.', ',')}</td>
+                <td><span class="state-badge badge-normal">${origemLabel}</span></td>
+              </tr>
+            `;
+          })
+          .join('');
       }
 
       if (paginationInfo) {
@@ -673,7 +698,6 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
       if (btnPrevPage) btnPrevPage.disabled = historyCurrentPage <= 1;
       if (btnNextPage) btnNextPage.disabled = historyCurrentPage >= historyTotalPages;
-
     } catch (err) {
       console.warn('Erro ao carregar histórico:', err);
     }
@@ -683,19 +707,16 @@ document.addEventListener('DOMContentLoaded', async () => {
   btnRefreshHistory?.addEventListener('click', () => loadHistory(historyCurrentPage));
 
   btnPrevPage?.addEventListener('click', () => {
-    if (historyCurrentPage > 1) {
-      loadHistory(historyCurrentPage - 1);
-    }
+    if (historyCurrentPage > 1) loadHistory(historyCurrentPage - 1);
   });
 
   btnNextPage?.addEventListener('click', () => {
-    if (historyCurrentPage < historyTotalPages) {
-      loadHistory(historyCurrentPage + 1);
-    }
+    if (historyCurrentPage < historyTotalPages) loadHistory(historyCurrentPage + 1);
   });
 
-
-  // Notificação toast moderna (sem usar window.alert/window.confirm bloqueados em iframes)
+  // ============================================================================
+  // 6. TOASTS, BACKUP E LOGOUT
+  // ============================================================================
   function showToast(message, type = 'info') {
     let toast = document.getElementById('sghToast');
     if (!toast) {
@@ -708,12 +729,12 @@ document.addEventListener('DOMContentLoaded', async () => {
         background: #1e293b;
         color: #f8fafc;
         padding: 12px 20px;
-        border-radius: 8px;
+        border-radius: 6px;
         border: 1px solid #334155;
-        box-shadow: 0 10px 25px rgba(0,0,0,0.5);
-        font-size: 0.9rem;
+        box-shadow: 0 10px 25px rgba(0,0,0,0.4);
+        font-size: 0.875rem;
         z-index: 9999;
-        transition: all 0.3s ease;
+        transition: all 0.25s ease;
         opacity: 0;
         transform: translateY(10px);
       `;
@@ -730,7 +751,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       toast.style.color = '#fecaca';
     } else {
       toast.style.borderColor = 'var(--brand-blue)';
-      toast.style.background = '#131f3d';
+      toast.style.background = '#0f172a';
       toast.style.color = '#e0f2fe';
     }
 
@@ -745,9 +766,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     }, 4000);
   }
 
-  // ============================================================================
-  // 7. BACKUP DOS DADOS (EXPORTAÇÃO JSON)
-  // ============================================================================
   btnBackup?.addEventListener('click', async () => {
     try {
       btnBackup.setAttribute('disabled', 'true');
@@ -757,7 +775,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         const url = URL.createObjectURL(blob);
         const link = document.createElement('a');
         link.href = url;
-        link.download = res.snapshot.nomeArquivo || 'sgh_backup.json';
+        link.download = res.snapshot.nomeArquivo || 'sgh_supabase_backup.json';
         document.body.appendChild(link);
         link.click();
         link.remove();
@@ -765,386 +783,85 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
       showToast(res?.mensagem || 'Backup exportado com sucesso!', 'success');
     } catch (err) {
-      showToast('Falha ao gerar backup: ' + err.message, 'danger');
+      showToast(`Falha ao gerar backup: ${err.message}`, 'danger');
     } finally {
       btnBackup.removeAttribute('disabled');
     }
   });
 
-  // ============================================================================
-  // 8. LOGOUT SEGURO E IMEDIATO
-  // ============================================================================
   btnLogout?.addEventListener('click', async () => {
     try {
       btnLogout.setAttribute('disabled', 'true');
       btnLogout.style.opacity = '0.5';
+      unsubscribeSupabaseRealtime();
       await SghApi.logout();
     } catch (err) {
       console.warn('Erro na requisição de logout:', err);
     } finally {
-      sessionStorage.removeItem('sgh_session_token');
       window.location.replace('/login.html');
     }
   });
 
   // ============================================================================
-  // 9. CENTRAL DE DISPOSITIVOS E AUTO-DETECÇÃO (ARDUINO & ESP32)
+  // 7. MODAL DE FIRMWARE WI-FI & CONFIGURAÇÕES
   // ============================================================================
-  async function loadAvailableDevices() {
-    try {
-      const res = await SghApi.getDevices();
-      if (!res || !res.sucesso) return;
-
-      const devices = res.dispositivos || [];
-      if (!deviceChipsContainer) return;
-
-      if (devices.length === 0) {
-        deviceChipsContainer.innerHTML = '<span style="color: var(--text-dim); font-size: 0.75rem;">Nenhum dispositivo USB detectado. Conecte seu Arduino ou ESP32 via cabo USB.</span>';
-        return;
-      }
-
-      deviceChipsContainer.innerHTML = devices.map(dev => {
-        const isCurrent = dev.conectado;
-        const iconSymbol = dev.tipo === 'arduino' ? '⚡' : (dev.tipo === 'esp32' ? '📶' : '🔌');
-        const badgeColor = dev.tipo === 'arduino' ? '#10b981' : (dev.tipo === 'esp32' ? '#06b6d4' : '#94a3b8');
-        return `
-          <button type="button" class="device-chip ${isCurrent ? 'active' : ''}" data-path="${dev.path}" data-baud="${dev.baudRecomendado}" title="${dev.descricao}">
-            <span>${iconSymbol}</span>
-            <strong>${dev.nomeAmigavel}</strong>
-            <span style="color: ${badgeColor}; font-family: monospace;">(${dev.path})</span>
-            ${isCurrent ? '<span style="color: #10b981; font-size: 0.7rem;">● Conectado</span>' : '<span style="color: var(--text-dim); font-size: 0.7rem;">Conectar</span>'}
-          </button>
-        `;
-      }).join('');
-
-      // Adiciona listener de clique direto nos chips de dispositivos
-      deviceChipsContainer.querySelectorAll('.device-chip').forEach(chip => {
-        chip.addEventListener('click', async () => {
-          const path = chip.getAttribute('data-path');
-          const baud = parseInt(chip.getAttribute('data-baud') || '115200', 10);
-          if (!path) return;
-
-          showToast(`Conectando a ${path}...`, 'info');
-          try {
-            const connectRes = await SghApi.connectSerial(path, baud);
-            if (connectRes && connectRes.sucesso) {
-              showToast(`Conectado com sucesso a ${path}!`, 'success');
-              if (cfgPortaSerial) cfgPortaSerial.value = path;
-              await fetchStatus();
-              await loadAvailableDevices();
-            } else {
-              showToast(connectRes?.mensagem || `Falha ao conectar em ${path}.`, 'warning');
-            }
-          } catch (err) {
-            showToast('Erro ao conectar dispositivo: ' + err.message, 'danger');
-          }
-        });
-      });
-    } catch (err) {
-      console.warn('Erro ao carregar lista de dispositivos:', err);
-    }
-  }
-
-  // Botão e Seletor de Simulação (Demo / Fallback)
-  btnToggleSim?.addEventListener('click', async () => {
-    try {
-      const res = await SghApi.toggleSimulation();
-      if (res && res.sucesso) {
-        showToast(res.mensagem, res.dados?.ativo ? 'info' : 'success');
-        await fetchStatus();
-        await loadAlerts();
-        await loadHistory(1);
-      }
-    } catch (err) {
-      showToast('Erro ao alternar simulação: ' + err.message, 'danger');
-    }
-  });
-
-  simScenarioSelect?.addEventListener('change', async () => {
-    const cenario = simScenarioSelect.value;
-    try {
-      const res = await SghApi.setSimulationScenario(cenario);
-      if (res && res.sucesso) {
-        showToast(res.mensagem, 'info');
-        await fetchStatus();
-        await loadAlerts();
-        await loadHistory(1);
-      }
-    } catch (err) {
-      showToast('Erro ao alterar cenário de simulação: ' + err.message, 'danger');
-    }
-  });
-
-  // Botão de Auto-Detecção Plug & Play
-  btnAutoDetect?.addEventListener('click', async () => {
-    if (btnAutoDetect) {
-      btnAutoDetect.disabled = true;
-      btnAutoDetect.textContent = 'Varrendo Portas USB...';
-    }
-
-    try {
-      const res = await SghApi.autoDetectDevice();
-      if (res && res.sucesso && res.dispositivo) {
-        showToast(res.mensagem, 'success');
-        if (cfgPortaSerial) cfgPortaSerial.value = res.dispositivo.path;
-      } else {
-        showToast((res && res.mensagem) || 'Nenhum Arduino ou ESP32 identificado automaticamente.', 'warning');
-      }
-      await fetchStatus();
-      await loadAvailableDevices();
-    } catch (err) {
-      showToast('Erro durante auto-detecção: ' + err.message, 'danger');
-    } finally {
-      if (btnAutoDetect) {
-        btnAutoDetect.disabled = false;
-        btnAutoDetect.innerHTML = `
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"></path>
-          </svg>
-          Auto-Detectar
-        `;
-      }
-    }
-  });
-
-  // Conexão direta via Web Serial no Dashboard
-  btnWebSerialDash?.addEventListener('click', async () => {
-    if (webSerial.isConnected) {
-      await webSerial.disconnect();
-      showToast('Dispositivo USB desconectado do navegador.', 'info');
-      return;
-    }
-
-    if (!webSerial.isSupported()) {
-      showToast('Seu navegador não suporta Web Serial API. Para conexão USB direta, utilize Google Chrome ou Microsoft Edge.', 'danger');
-      return;
-    }
-
-    try {
-      showToast('Selecione a porta USB do seu ESP32/Arduino na janela do navegador...', 'info');
-      await webSerial.connect(115200);
-      showToast('ESP32 / Arduino conectado com sucesso via Web Serial USB!', 'success');
-    } catch (err) {
-      showToast(err.message, 'danger');
-    }
-  });
-
-  webSerial.onStatusChange(({ connected, error }) => {
-    if (btnWebSerialDash) {
-      if (connected) {
-        btnWebSerialDash.textContent = '🔌 USB Conectado (Clique p/ Desconectar)';
-        btnWebSerialDash.classList.remove('btn-primary');
-        btnWebSerialDash.classList.add('btn-secondary');
-      } else {
-        btnWebSerialDash.textContent = '🔌 Conectar USB (Web Serial)';
-        btnWebSerialDash.classList.remove('btn-secondary');
-        btnWebSerialDash.classList.add('btn-primary');
-      }
-    }
-
-    if (deviceHubBadge && connected) {
-      deviceHubBadge.textContent = '● Web Serial Ativo';
-      deviceHubBadge.className = 'state-badge badge-normal';
-    }
-    if (deviceHubName && connected) {
-      deviceHubName.textContent = 'ESP32 / Arduino (Conectado via USB Web Serial)';
-    }
-    if (deviceAvatarIcon && connected) {
-      deviceAvatarIcon.className = 'device-avatar-icon esp32';
-    }
-
-    if (error) {
-      showToast(error, 'danger');
-    }
-  });
-
-  let lastWebSerialHistoryTime = 0;
-  webSerial.onReading((data) => {
-    // Ao receber dados do WebSerial, atualiza o status instantaneamente
-    fetchStatus();
-    const now = Date.now();
-    if (now - lastWebSerialHistoryTime > 8000) {
-      lastWebSerialHistoryTime = now;
-      loadHistory(historyCurrentPage);
-    }
-  });
-
-  // ============================================================================
-  // 10. MODAL DE CÓDIGO-FONTE E ESQUEMA DE LIGAÇÃO
-  // ============================================================================
-  btnOpenFirmwareModal?.addEventListener('click', () => {
-    firmwareModal?.classList.add('active');
-  });
-
-  btnCloseFirmwareModal?.addEventListener('click', () => {
-    firmwareModal?.classList.remove('active');
-  });
-
-  btnCloseFirmwareGuide?.addEventListener('click', () => {
-    firmwareModal?.classList.remove('active');
-  });
-
-  tabFirmwareArduino?.addEventListener('click', () => {
-    tabFirmwareArduino.classList.add('active');
-    tabFirmwareEsp32?.classList.remove('active');
-    tabFirmwareFaq?.classList.remove('active');
-    if (firmwarePanelArduino) firmwarePanelArduino.style.display = 'block';
-    if (firmwarePanelEsp32) firmwarePanelEsp32.style.display = 'none';
-    if (firmwarePanelFaq) firmwarePanelFaq.style.display = 'none';
-  });
+  btnOpenFirmwareModal?.addEventListener('click', () => firmwareModal?.classList.add('active'));
+  btnCloseFirmwareModal?.addEventListener('click', () => firmwareModal?.classList.remove('active'));
+  btnCloseFirmwareGuide?.addEventListener('click', () => firmwareModal?.classList.remove('active'));
 
   tabFirmwareEsp32?.addEventListener('click', () => {
     tabFirmwareEsp32.classList.add('active');
-    tabFirmwareArduino?.classList.remove('active');
     tabFirmwareFaq?.classList.remove('active');
-    if (firmwarePanelArduino) firmwarePanelArduino.style.display = 'none';
     if (firmwarePanelEsp32) firmwarePanelEsp32.style.display = 'block';
     if (firmwarePanelFaq) firmwarePanelFaq.style.display = 'none';
   });
 
   tabFirmwareFaq?.addEventListener('click', () => {
     tabFirmwareFaq.classList.add('active');
-    tabFirmwareArduino?.classList.remove('active');
     tabFirmwareEsp32?.classList.remove('active');
-    if (firmwarePanelArduino) firmwarePanelArduino.style.display = 'none';
     if (firmwarePanelEsp32) firmwarePanelEsp32.style.display = 'none';
     if (firmwarePanelFaq) firmwarePanelFaq.style.display = 'block';
-  });
-
-  btnCopyArduinoCode?.addEventListener('click', async () => {
-    const code = codeArduinoSnippet?.textContent || '';
-    try {
-      await navigator.clipboard.writeText(code);
-      showToast('Código para Arduino copiado com sucesso!', 'success');
-    } catch {
-      showToast('Selecione e copie o código manualmente.', 'info');
-    }
   });
 
   btnCopyEsp32Code?.addEventListener('click', async () => {
     const code = codeEsp32Snippet?.textContent || '';
     try {
       await navigator.clipboard.writeText(code);
-      showToast('Código para ESP32 copiado com sucesso!', 'success');
+      showToast('Modelo de config.h copiado!', 'success');
     } catch {
       showToast('Selecione e copie o código manualmente.', 'info');
     }
   });
 
-  // ============================================================================
-  // 11. MODAL DE CONFIGURAÇÕES
-  // ============================================================================
   btnOpenSettings?.addEventListener('click', async () => {
     try {
       const res = await SghApi.getConfig();
       if (res && res.sucesso) {
-        const c = res.dados;
-        if (cfgTarifaM3) cfgTarifaM3.value = c.tarifa_m3 || '4.50';
-        if (cfgCalibracao) cfgCalibracao.value = c.fator_calibracao || '7.5';
-        if (cfgMaxVazao) cfgMaxVazao.value = c.vazao_maxima_lmin || '30.0';
-        if (cfgTempoContinuo) cfgTempoContinuo.value = c.tempo_fluxo_continuo_min || '45';
-        if (cfgHoraInicio) cfgHoraInicio.value = c.horario_inativo_inicio || '01:00';
-        if (cfgHoraFim) cfgHoraFim.value = c.horario_inativo_fim || '05:00';
-        
-        const currentPort = c.porta_serial || 'COM3';
-        if (cfgPortaSerial) cfgPortaSerial.value = currentPort;
-        if (cfgPortaSelect) {
-          const match = Array.from(cfgPortaSelect.options).some(opt => opt.value === currentPort);
-          cfgPortaSelect.value = match ? currentPort : 'custom';
+        const c = res.dados || {};
+        if (cfgTarifaM3 && c.tarifa_m3 !== undefined) cfgTarifaM3.value = c.tarifa_m3;
+        if (cfgCalibracao && c.fator_calibracao !== undefined) cfgCalibracao.value = c.fator_calibracao;
+        if (cfgMaxVazao && c.vazao_maxima_lmin !== undefined) cfgMaxVazao.value = c.vazao_maxima_lmin;
+        if (cfgTempoContinuo && c.tempo_fluxo_continuo_min !== undefined) cfgTempoContinuo.value = c.tempo_fluxo_continuo_min;
+        if (cfgHoraInicio && c.horario_inativo_inicio !== undefined) cfgHoraInicio.value = c.horario_inativo_inicio;
+        if (cfgHoraFim && c.horario_inativo_fim !== undefined) cfgHoraFim.value = c.horario_inativo_fim;
+        if (cfgOfflineTimeoutSec && c.device_offline_timeout_sec !== undefined) {
+          cfgOfflineTimeoutSec.value = c.device_offline_timeout_sec;
         }
-
-        if (portConnectionFeedback) {
-          portConnectionFeedback.textContent = 'Selecione na lista ou digite a porta atribuída pelo SO ao Arduino ou ESP32.';
-          portConnectionFeedback.style.color = 'var(--text-dim)';
+        if (cfgIntervaloLeituraMs && c.intervalo_leitura_ms !== undefined) {
+          cfgIntervaloLeituraMs.value = c.intervalo_leitura_ms;
         }
       }
       settingsModal?.classList.add('active');
     } catch (err) {
-      console.error('Erro ao abrir configurações:', err);
+      showToast(`Erro ao carregar configurações: ${err.message}`, 'danger');
     }
   });
 
   btnCloseSettings?.addEventListener('click', () => settingsModal?.classList.remove('active'));
   btnCancelSettings?.addEventListener('click', () => settingsModal?.classList.remove('active'));
 
-  // Sincronização do Perfil de Hardware
-  cfgPerfilHardware?.addEventListener('change', () => {
-    const profile = cfgPerfilHardware.value;
-    if (profile === 'arduino_9600' && cfgBaudRate) {
-      cfgBaudRate.value = '9600';
-    } else if ((profile === 'arduino_115200' || profile === 'esp32') && cfgBaudRate) {
-      cfgBaudRate.value = '115200';
-    }
-  });
-
-  // Sincronização da seleção manual de porta
-  cfgPortaSelect?.addEventListener('change', () => {
-    const selected = cfgPortaSelect.value;
-    if (selected && selected !== 'custom' && cfgPortaSerial) {
-      cfgPortaSerial.value = selected;
-    } else if (selected === 'custom' && cfgPortaSerial) {
-      cfgPortaSerial.focus();
-    }
-  });
-
-  cfgPortaSerial?.addEventListener('input', () => {
-    const typed = cfgPortaSerial.value.trim();
-    if (cfgPortaSelect) {
-      const match = Array.from(cfgPortaSelect.options).some(opt => opt.value === typed);
-      cfgPortaSelect.value = match ? typed : 'custom';
-    }
-  });
-
-  // Testar conexão direta com a porta selecionada manualmente
-  btnTestPortConnection?.addEventListener('click', async () => {
-    const porta = cfgPortaSerial?.value.trim();
-    const baud = cfgBaudRate ? parseInt(cfgBaudRate.value, 10) : 115200;
-
-    if (!porta) {
-      showToast('Por favor, informe a porta serial manualmente.', 'danger');
-      if (portConnectionFeedback) {
-        portConnectionFeedback.textContent = 'Informe o nome da porta serial (ex: COM3, /dev/ttyUSB0).';
-        portConnectionFeedback.style.color = 'var(--danger)';
-      }
-      return;
-    }
-
-    if (portConnectionFeedback) {
-      portConnectionFeedback.textContent = `Tentando conectar a ${porta} (${baud} bps)...`;
-      portConnectionFeedback.style.color = 'var(--brand-blue)';
-    }
-
-    try {
-      const res = await SghApi.connectSerial(porta, baud);
-      if (res && res.sucesso) {
-        if (portConnectionFeedback) {
-          portConnectionFeedback.textContent = `Conectado com sucesso à porta ${porta}!`;
-          portConnectionFeedback.style.color = 'var(--success)';
-        }
-        showToast(`Conectado com sucesso à porta ${porta}!`, 'success');
-        await fetchStatus();
-        await loadAvailableDevices();
-      } else {
-        const msg = (res && res.mensagem) || 'Falha ao conectar na porta selecionada.';
-        if (portConnectionFeedback) {
-          portConnectionFeedback.textContent = `Aviso: ${msg}`;
-          portConnectionFeedback.style.color = 'var(--warning)';
-        }
-        showToast(msg, 'warning');
-      }
-    } catch (err) {
-      if (portConnectionFeedback) {
-        portConnectionFeedback.textContent = `Erro ao conectar: ${err.message}`;
-        portConnectionFeedback.style.color = 'var(--danger)';
-      }
-      showToast('Erro ao testar porta serial: ' + err.message, 'danger');
-    }
-  });
-
-  // Salvar configurações
   settingsForm?.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const baud = cfgBaudRate ? parseInt(cfgBaudRate.value, 10) : 115200;
     const payload = {
       tarifa_m3: parseFloat(cfgTarifaM3.value),
       fator_calibracao: parseFloat(cfgCalibracao.value),
@@ -1152,43 +869,130 @@ document.addEventListener('DOMContentLoaded', async () => {
       tempo_fluxo_continuo_min: parseInt(cfgTempoContinuo.value, 10),
       horario_inativo_inicio: cfgHoraInicio.value,
       horario_inativo_fim: cfgHoraFim.value,
-      porta_serial: cfgPortaSerial.value.trim()
+      device_offline_timeout_sec: parseInt(cfgOfflineTimeoutSec.value, 10),
+      intervalo_leitura_ms: parseInt(cfgIntervaloLeituraMs.value, 10)
     };
 
     try {
       await SghApi.updateConfig(payload);
-      if (cfgPortaSerial.value.trim()) {
-        await SghApi.connectSerial(cfgPortaSerial.value.trim(), baud);
-      }
+      offlineTimeoutSec = Math.max(5, payload.device_offline_timeout_sec || offlineTimeoutSec);
+      restartPollingTimer(payload.intervalo_leitura_ms);
       settingsModal?.classList.remove('active');
-      await fetchStatus();
-      await loadAvailableDevices();
-      showToast('Configurações salvas e aplicadas com sucesso!', 'success');
+      await fetchStatus(false);
+      showToast('Configurações salvas no Supabase com sucesso!', 'success');
     } catch (err) {
-      showToast('Erro ao salvar configurações: ' + err.message, 'danger');
+      showToast(`Erro ao salvar configurações: ${err.message}`, 'danger');
     }
   });
 
+  function restartPollingTimer(newIntervalMs) {
+    const parsed = Number(newIntervalMs);
+    if (Number.isFinite(parsed) && parsed >= 1000) {
+      syncIntervalMs = parsed;
+    }
+    if (pollingTimer) clearInterval(pollingTimer);
+    pollingTimer = setInterval(() => fetchStatus(false), syncIntervalMs);
+  }
+
   // ============================================================================
-  // INICIALIZAÇÃO E IDENTIFICAÇÃO DE SESSÃO
+  // 8. INICIALIZAÇÃO: SESSÃO, SUPABASE REALTIME & DADOS INICIAIS
   // ============================================================================
   try {
     const sess = await SghApi.checkSession();
-    if (sess && sess.autenticado && sess.usuario) {
-      if (userNameBadge) {
-        userNameBadge.textContent = sess.usuario.username || 'Operador';
-      }
+    if (!sess || !sess.autenticado) {
+      window.location.replace('/login.html');
+      return;
     }
+
+    if (userNameBadge && sess.usuario?.username) {
+      userNameBadge.textContent = sess.usuario.username;
+    }
+
+    // Injeta SUPABASE_URL e SUPABASE_ANON_KEY públicos no snippet do modal se disponíveis
+    if (codeEsp32Snippet && sess.supabaseConfig?.url) {
+      codeEsp32Snippet.textContent = `// Copie para firmware/config.h na Arduino IDE
+#define WIFI_SSID "SEU_SSID_WIFI"
+#define WIFI_PASS "SUA_SENHA_WIFI"
+#define SUPABASE_URL "${sess.supabaseConfig.url}"
+#define SUPABASE_ANON_KEY "${sess.supabaseConfig.anonKey || 'SUA_SUPABASE_ANON_KEY'}"
+#define DEVICE_INGEST_TOKEN "TOKEN_GERADO_NA_CENTRAL_WIFI"
+#define DEVICE_NAME "Sensor Principal SGH"
+#define SENSOR_PIN 4
+#define CALIBRATION_FACTOR 7.5f`;
+    }
+
+    // Carrega parâmetros de polling/timeout configurados no Supabase
+    try {
+      const cfgRes = await SghApi.getConfig();
+      const cfgData = cfgRes?.dados || {};
+      const parsedTimeout = Number(cfgData.device_offline_timeout_sec);
+      if (Number.isFinite(parsedTimeout) && parsedTimeout >= 5) {
+        offlineTimeoutSec = parsedTimeout;
+      }
+      const parsedInterval = Number(cfgData.intervalo_leitura_ms);
+      if (Number.isFinite(parsedInterval) && parsedInterval >= 1000) {
+        syncIntervalMs = parsedInterval;
+      }
+    } catch {
+      // Mantém intervalo padrão até carregar configurações
+    }
+
+    initChart();
+
+    const rtInit = await initSupabaseClient(sess.supabaseConfig, sess.supabaseSession);
+    if (rtInit.enabled) {
+      realtimeStatusLabel = 'Conectando Realtime...';
+      subscribeSupabaseRealtime({
+        onChannelStatus: (status) => {
+          if (status === 'SUBSCRIBED') {
+            realtimeStatusLabel = 'Realtime Ativo (WebSocket)';
+          } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+            realtimeStatusLabel = 'Realtime Instável (Sync HTTP)';
+          } else {
+            realtimeStatusLabel = `Supabase (${status})`;
+          }
+          if (hubSupabaseSync) {
+            hubSupabaseSync.textContent = realtimeStatusLabel;
+            hubSupabaseSync.style.color = status === 'CHANNEL_ERROR' ? 'var(--warning)' : 'var(--success)';
+          }
+        },
+        onReading: async (newReading) => {
+          if (newReading && newReading.timestamp) {
+            addChartPoint(
+              new Date(newReading.timestamp).toLocaleTimeString('pt-BR'),
+              Number(newReading.vazao_lmin || 0)
+            );
+          }
+          await fetchStatus(false);
+          if (historyCurrentPage === 1) {
+            await loadHistory(1);
+          }
+        },
+        onDevice: async () => {
+          await fetchStatus(false);
+        },
+        onAlert: async () => {
+          await Promise.all([loadAlerts(), fetchStatus(false)]);
+        },
+        onConfig: async () => {
+          await fetchStatus(false);
+        }
+      });
+    } else {
+      realtimeStatusLabel = 'Sincronizado via Supabase API';
+    }
+
+    await Promise.all([
+      seedInitialChartFromSupabase(),
+      fetchStatus(false),
+      loadAlerts(),
+      loadHistory(1)
+    ]);
+
+    restartPollingTimer(syncIntervalMs);
+    setInterval(loadAlerts, 10000);
   } catch (err) {
-    console.warn('Verificação de sessão inicial:', err);
+    console.error('Erro na inicialização do painel:', err);
+    showToast(`Falha ao inicializar painel: ${err.message}`, 'danger');
   }
-
-  initChart();
-  startPolling();
-  loadAlerts();
-  loadHistory(1);
-  loadAvailableDevices();
-  setInterval(loadAlerts, 5000);
-  setInterval(loadAvailableDevices, 8000);
 });
-

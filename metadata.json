@@ -1,6 +1,6 @@
 {
   "name": "SGH — Sistema de Gerenciamento Hidráulico",
-  "description": "Sistema offline para monitoramento de vazão de água em tempo real, consumo acumulado, estimativa de custos financeiros e detecção de vazamentos via ESP32.",
+  "description": "Sistema para monitoramento de vazão de água em tempo real via Wi-Fi com ESP32, persistência e Realtime no Supabase (PostgreSQL), estimativa de custos e detecção inteligente de vazamentos.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

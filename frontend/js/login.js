@@ -1,7 +1,6 @@
 import { SghApi } from './api.js';
 
 document.addEventListener('DOMContentLoaded', async () => {
-  // Elementos do formulário
   const authForm = document.getElementById('authForm');
   const authTitle = document.getElementById('authTitle');
   const authSubtitle = document.getElementById('authSubtitle');
@@ -11,15 +10,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   const confirmPasswordInput = document.getElementById('confirmPassword');
   const confirmPasswordLabel = document.getElementById('confirmPasswordLabel');
   const confirmPasswordGroup = document.getElementById('confirmPasswordGroup');
-  
-  // Controles de Recuperação
-  const recoveryGroup = document.getElementById('recoveryGroup');
-  const displayRecoveryCode = document.getElementById('displayRecoveryCode');
-  const btnRefreshRecoveryCode = document.getElementById('btnRefreshRecoveryCode');
-  const btnUseRecoveryCode = document.getElementById('btnUseRecoveryCode');
-  const recoveryCodeInput = document.getElementById('recoveryCodeInput');
 
-  // Alternadores e Helpers
+  const recoveryGroup = document.getElementById('recoveryGroup');
+  const recoveryKeyInput = document.getElementById('recoveryKeyInput');
+
   const togglePasswordBtn = document.getElementById('togglePasswordBtn');
   const eyeIcon = document.getElementById('eyeIcon');
   const loginOptionsRow = document.getElementById('loginOptionsRow');
@@ -34,16 +28,13 @@ document.addEventListener('DOMContentLoaded', async () => {
   const switchPromptText = document.getElementById('switchPromptText');
 
   let currentMode = 'login'; // 'login', 'register' ou 'recover'
-  let latestFetchedRecoveryCode = '';
 
-  // Lembrar usuário salvo
   const savedUsername = localStorage.getItem('sgh_remembered_username');
   if (savedUsername && usernameInput) {
     usernameInput.value = savedUsername;
     if (chkRememberMe) chkRememberMe.checked = true;
   }
 
-  // Verifica se já existe uma sessão ativa válida de forma silenciosa
   try {
     const session = await SghApi.checkSession();
     if (session && session.autenticado) {
@@ -54,39 +45,20 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Permanece no formulário normalmente
   }
 
-  // Busca e exibe o código de recuperação instantâneo do servidor
-  async function fetchNewRecoveryCode() {
-    if (!displayRecoveryCode) return;
-    displayRecoveryCode.textContent = '...';
-    try {
-      const res = await SghApi.getRecoveryCode();
-      if (res && res.sucesso && res.codigo) {
-        latestFetchedRecoveryCode = res.codigo;
-        displayRecoveryCode.textContent = res.codigo;
-      } else {
-        latestFetchedRecoveryCode = '1234';
-        displayRecoveryCode.textContent = '1234';
-      }
-    } catch {
-      latestFetchedRecoveryCode = '1234';
-      displayRecoveryCode.textContent = '1234';
-    }
-  }
-
-  // Alternar entre modo de Login, Criação de Conta e Recuperação
   function setMode(mode) {
     currentMode = mode;
     clearAlert();
 
     if (mode === 'recover') {
       authTitle.textContent = 'Recuperar Senha';
-      authSubtitle.textContent = 'Redefinição simplificada usando código ou PIN 1234';
+      authSubtitle.textContent = 'Redefinição via Chave Mestra configurada no servidor';
 
       recoveryGroup.style.display = 'block';
-      if (recoveryCodeInput) recoveryCodeInput.setAttribute('required', 'true');
+      if (recoveryKeyInput) recoveryKeyInput.setAttribute('required', 'true');
 
       passwordLabel.textContent = 'Nova Senha';
-      passwordInput.placeholder = 'Mínimo 4 caracteres';
+      passwordInput.placeholder = 'Mínimo 6 caracteres';
+      passwordInput.autocomplete = 'new-password';
 
       confirmPasswordGroup.style.display = 'block';
       confirmPasswordLabel.textContent = 'Confirmar Nova Senha';
@@ -98,19 +70,17 @@ document.addEventListener('DOMContentLoaded', async () => {
       btnText.textContent = 'Redefinir Senha e Entrar';
       switchPromptText.textContent = 'Lembrou sua senha?';
       btnSwitchMode.textContent = 'Voltar ao Login';
-      usernameInput.placeholder = 'Nome do usuário (ex: admin)';
-
-      fetchNewRecoveryCode();
-
+      usernameInput.placeholder = 'Informe o nome de usuário';
     } else if (mode === 'register') {
       authTitle.textContent = 'Criar Conta';
       authSubtitle.textContent = 'Cadastre um novo operador no SGH';
 
       recoveryGroup.style.display = 'none';
-      if (recoveryCodeInput) recoveryCodeInput.removeAttribute('required');
+      if (recoveryKeyInput) recoveryKeyInput.removeAttribute('required');
 
       passwordLabel.textContent = 'Senha de Acesso';
-      passwordInput.placeholder = 'Mínimo 4 caracteres';
+      passwordInput.placeholder = 'Mínimo 6 caracteres';
+      passwordInput.autocomplete = 'new-password';
 
       confirmPasswordGroup.style.display = 'block';
       confirmPasswordLabel.textContent = 'Confirmar Senha';
@@ -122,18 +92,17 @@ document.addEventListener('DOMContentLoaded', async () => {
       btnText.textContent = 'Cadastrar e Acessar';
       switchPromptText.textContent = 'Já possui uma conta?';
       btnSwitchMode.textContent = 'Voltar ao Login';
-      usernameInput.placeholder = 'Ex: operador_02';
-
+      usernameInput.placeholder = 'Escolha um nome de usuário';
     } else {
-      // Modo: login
       authTitle.textContent = 'Login';
       authSubtitle.textContent = 'Sistema de Gerenciamento Hidráulico';
 
       recoveryGroup.style.display = 'none';
-      if (recoveryCodeInput) recoveryCodeInput.removeAttribute('required');
+      if (recoveryKeyInput) recoveryKeyInput.removeAttribute('required');
 
       passwordLabel.textContent = 'Senha de Acesso';
       passwordInput.placeholder = '••••••••';
+      passwordInput.autocomplete = 'current-password';
 
       confirmPasswordGroup.style.display = 'none';
       confirmPasswordInput.removeAttribute('required');
@@ -143,7 +112,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       btnText.textContent = 'Entrar';
       switchPromptText.textContent = 'Não tem uma conta?';
       btnSwitchMode.textContent = 'Criar conta';
-      usernameInput.placeholder = 'Ex: admin';
+      usernameInput.placeholder = 'Digite seu usuário';
     }
   }
 
@@ -157,22 +126,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   });
 
-  // Ação de Usar Código Imediato
-  btnUseRecoveryCode?.addEventListener('click', () => {
-    if (recoveryCodeInput && latestFetchedRecoveryCode) {
-      recoveryCodeInput.value = latestFetchedRecoveryCode;
-      showAlert(`Código [${latestFetchedRecoveryCode}] preenchido automaticamente!`, 'success');
-      if (passwordInput) passwordInput.focus();
-    }
-  });
-
-  // Ação de Gerar Novo Código
-  btnRefreshRecoveryCode?.addEventListener('click', () => {
-    fetchNewRecoveryCode();
-    showAlert('Novo código gerado com sucesso.', 'info');
-  });
-
-  // Alternar visualização da senha
   togglePasswordBtn?.addEventListener('click', () => {
     const isPassword = passwordInput.getAttribute('type') === 'password';
     const newType = isPassword ? 'text' : 'password';
@@ -180,25 +133,21 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (confirmPasswordInput) {
       confirmPasswordInput.setAttribute('type', newType);
     }
-    
-    // Atualiza SVG do ícone do olho
+
     if (eyeIcon) {
-      if (isPassword) {
-        eyeIcon.innerHTML = `
+      eyeIcon.innerHTML = isPassword
+        ? `
           <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path>
           <line x1="1" y1="1" x2="23" y2="23"></line>
-        `;
-      } else {
-        eyeIcon.innerHTML = `
+        `
+        : `
           <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
           <circle cx="12" cy="12" r="3"></circle>
         `;
-      }
     }
     togglePasswordBtn.setAttribute('aria-label', isPassword ? 'Ocultar senha' : 'Exibir senha');
   });
 
-  // Submissão do formulário
   authForm?.addEventListener('submit', async (e) => {
     e.preventDefault();
     clearAlert();
@@ -206,7 +155,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const username = usernameInput.value.trim();
     const password = passwordInput.value;
     const confirmPassword = confirmPasswordInput.value;
-    const codeOrPin = recoveryCodeInput ? recoveryCodeInput.value.trim() : '';
+    const recoveryKey = recoveryKeyInput ? recoveryKeyInput.value.trim() : '';
 
     if (!username) {
       showAlert('Por favor, informe o nome de usuário.', 'danger');
@@ -214,7 +163,6 @@ document.addEventListener('DOMContentLoaded', async () => {
       return;
     }
 
-    // Salva ou remove o usuário lembrado
     if (chkRememberMe && chkRememberMe.checked) {
       localStorage.setItem('sgh_remembered_username', username);
     } else {
@@ -222,14 +170,14 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     if (currentMode === 'recover') {
-      if (!codeOrPin) {
-        showAlert('Informe o código de 6 dígitos exibido na tela ou o PIN 1234.', 'danger');
-        recoveryCodeInput.focus();
+      if (!recoveryKey) {
+        showAlert('Informe a Chave Mestra de Recuperação do servidor.', 'danger');
+        recoveryKeyInput?.focus();
         return;
       }
 
-      if (!password || password.length < 4) {
-        showAlert('A nova senha deve conter no mínimo 4 caracteres.', 'danger');
+      if (!password || password.length < 6) {
+        showAlert('A nova senha deve conter no mínimo 6 caracteres.', 'danger');
         passwordInput.focus();
         return;
       }
@@ -246,8 +194,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         return;
       }
 
-      if (!password || password.length < 4) {
-        showAlert('A senha deve conter no mínimo 4 caracteres.', 'danger');
+      if (!password || password.length < 6) {
+        showAlert('A senha deve conter no mínimo 6 caracteres.', 'danger');
         passwordInput.focus();
         return;
       }
@@ -257,27 +205,24 @@ document.addEventListener('DOMContentLoaded', async () => {
         confirmPasswordInput.focus();
         return;
       }
-    } else {
-      // Modo login
-      if (!password) {
-        showAlert('Por favor, informe a senha de acesso.', 'danger');
-        passwordInput.focus();
-        return;
-      }
+    } else if (!password) {
+      showAlert('Por favor, informe a senha de acesso.', 'danger');
+      passwordInput.focus();
+      return;
     }
 
     setLoading(true);
 
     try {
       if (currentMode === 'recover') {
-        const response = await SghApi.recoverAccount(username, codeOrPin, password, confirmPassword);
+        const response = await SghApi.recoverAccount(username, recoveryKey, password, confirmPassword);
         if (response && response.sucesso) {
           showAlert('Senha redefinida com sucesso! Acessando o sistema...', 'success');
           setTimeout(() => {
             window.location.href = '/dashboard.html';
-          }, 600);
+          }, 500);
         } else {
-          showAlert(response.erro || 'Falha ao recuperar conta.', 'danger');
+          showAlert(response?.erro || 'Falha ao recuperar conta.', 'danger');
         }
       } else if (currentMode === 'register') {
         const response = await SghApi.register(username, password, confirmPassword);
@@ -285,9 +230,9 @@ document.addEventListener('DOMContentLoaded', async () => {
           showAlert('Conta criada com sucesso! Redirecionando...', 'success');
           setTimeout(() => {
             window.location.href = '/dashboard.html';
-          }, 600);
+          }, 500);
         } else {
-          showAlert(response.erro || 'Erro ao criar conta.', 'danger');
+          showAlert(response?.erro || 'Erro ao criar conta.', 'danger');
         }
       } else {
         const response = await SghApi.login(username, password);
@@ -295,9 +240,9 @@ document.addEventListener('DOMContentLoaded', async () => {
           showAlert('Autenticado com sucesso! Redirecionando...', 'success');
           setTimeout(() => {
             window.location.href = '/dashboard.html';
-          }, 400);
+          }, 350);
         } else {
-          showAlert(response.erro || 'Credenciais inválidas. Verifique usuário e senha.', 'danger');
+          showAlert(response?.erro || 'Credenciais inválidas. Verifique usuário e senha.', 'danger');
         }
       }
     } catch (err) {

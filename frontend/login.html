@@ -52,51 +52,34 @@
         <div class="form-group">
           <label class="form-label" for="username" id="usernameLabel">Nome de Usuário</label>
           <div class="input-wrapper">
-            <input 
-              type="text" 
-              id="username" 
-              name="username" 
-              class="form-input" 
-              placeholder="Ex: admin" 
-              required 
+            <input
+              type="text"
+              id="username"
+              name="username"
+              class="form-input"
+              placeholder="Digite seu usuário"
+              required
               autocomplete="username"
               autofocus
             >
           </div>
         </div>
 
-        <!-- Método de Recuperação: Código Dinâmico de 6 Dígitos ou PIN 1234 -->
+        <!-- Campo de Chave Mestra de Recuperação (variável MASTER_RECOVERY_KEY do servidor) -->
         <div class="form-group" id="recoveryGroup" style="display: none;">
-          <label class="form-label">Código de Verificação de Segurança</label>
-          
-          <div class="recovery-code-card">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.5rem;">
-              <span style="font-size: 0.75rem; color: var(--text-muted); font-weight: 500;">Código do Servidor:</span>
-              <button type="button" id="btnRefreshRecoveryCode" class="auth-switch-link" style="font-size: 0.75rem;">
-                Gerar Novo
-              </button>
-            </div>
-
-            <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.5rem;">
-              <div class="recovery-code-number" id="displayRecoveryCode">------</div>
-              <button type="button" id="btnUseRecoveryCode" class="btn-secondary" style="font-size: 0.75rem; padding: 0.35rem 0.65rem;">
-                Usar Código
-              </button>
-            </div>
-          </div>
-
+          <label class="form-label" for="recoveryKeyInput">Chave Mestra de Recuperação</label>
           <div class="input-wrapper">
-            <input 
-              type="text" 
-              id="recoveryCodeInput" 
-              name="recoveryCodeInput" 
-              class="form-input" 
-              placeholder="Digite o código acima ou PIN 1234" 
+            <input
+              type="password"
+              id="recoveryKeyInput"
+              name="recoveryKeyInput"
+              class="form-input"
+              placeholder="Informe a MASTER_RECOVERY_KEY do servidor"
               autocomplete="off"
             >
           </div>
           <div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.35rem;">
-            Dica: você pode usar o código dinâmico gerado acima ou o PIN padrão <strong>1234</strong>.
+            A redefinição de senha exige a Chave Mestra configurada nas variáveis de ambiente do servidor.
           </div>
         </div>
 
@@ -104,13 +87,13 @@
         <div class="form-group" id="passwordGroup">
           <label class="form-label" for="password" id="passwordLabel">Senha de Acesso</label>
           <div class="input-wrapper">
-            <input 
-              type="password" 
-              id="password" 
-              name="password" 
-              class="form-input" 
-              placeholder="••••••••" 
-              required 
+            <input
+              type="password"
+              id="password"
+              name="password"
+              class="form-input"
+              placeholder="••••••••"
+              required
               autocomplete="current-password"
             >
             <button type="button" id="togglePasswordBtn" class="toggle-password" aria-label="Mostrar ou ocultar senha">
@@ -137,12 +120,12 @@
         <div class="form-group" id="confirmPasswordGroup" style="display: none;">
           <label class="form-label" for="confirmPassword" id="confirmPasswordLabel">Confirmar Senha</label>
           <div class="input-wrapper">
-            <input 
-              type="password" 
-              id="confirmPassword" 
-              name="confirmPassword" 
-              class="form-input" 
-              placeholder="Repita sua senha" 
+            <input
+              type="password"
+              id="confirmPassword"
+              name="confirmPassword"
+              class="form-input"
+              placeholder="Repita sua senha"
               autocomplete="new-password"
             >
           </div>

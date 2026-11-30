@@ -1,140 +1,344 @@
 /**
  * ==============================================================================
  * SGH — Sistema de Gerenciamento Hidráulico
- * Firmware Oficial para ESP32 (Arduino IDE C/C++)
+ * Firmware Oficial para ESP32 (100% Wi-Fi + Supabase, Sem Bluetooth / Sem USB)
  * ==============================================================================
- * 
- * Hardware:
- *   - Microcontrolador: ESP32 DevKit v1 (30 ou 38 pinos)
- *   - Sensor de Vazão: YF-S201 (1/2") ou TF-S201 (Efeito Hall)
- * 
- * ESQUEMA DE LIGAÇÃO E PINOUT:
- *   +--------------------+-------------------------+-------------------------------+
- *   | Sensor YF-S201     | ESP32 DevKit Pin        | Observações Elétricas         |
- *   +--------------------+-------------------------+-------------------------------+
- *   | Vermelho (VCC)     | VIN / 5V                | Sensor opera idealmente em 5V |
- *   | Preto (GND)        | GND                     | Terra comum                   |
- *   | Amarelo (Sinal)    | GPIO 2 (com divisor)    | Divisor de tensão obrigatório |
- *   +--------------------+-------------------------+-------------------------------+
- * 
- * CUIDADOS COM O GPIO 2 (STRAPPING PIN & NÍVEL DE TENSÃO):
- *   1. COMPATIBILIDADE DE TENSÃO: O sensor alimentado em 5V envia pulsos de 5V.
- *      O GPIO do ESP32 suporta no máximo 3.3V. É OBRIGATÓRIO usar um divisor resistivo:
- *        Sinal Sensor (5V) ---> [ Resistor 1kΩ ou 10kΩ ] ---> GPIO 2
- *                                                        |
- *                                               [ Resistor 2kΩ ou 20kΩ ]
- *                                                        |
- *                                                       GND
- *      Isso rebaixa 5V para ~3.3V protegendo a porta do ESP32.
- * 
- *   2. STRAPPING PIN: O GPIO 2 é um pino de strapping do ESP32. Se for mantido em nível
- *      ALTO durante o boot, pode interferir no modo de gravação (flashing). O divisor
- *      com referência ao GND garante que o pino inicie em nível baixo na inicialização.
- *      (O LED onboard da maioria das placas DevKit também pisca no GPIO 2).
- * 
- * FÓRMULA DE VAZÃO (YF-S201):
- *   Frequência (Hz) = Fator de Calibração * Q (L/min)  [YF-S201: 7.5 * Q]
- *   Q (L/min) = Frequência de pulsos [Hz] / Fator de Calibração
- *   - YF-S201 padrão: Fator = 7.5 (450 pulsos por litro)
- *   - TF-S201 padrão: Fator = 5.5 a 7.5 (depende da calibragem experimental)
- * 
- * FORMATO SERIAL ENVIADO (1 linha JSON por segundo a 115200 baud):
- *   {"vazao_lmin":3.46,"litros_totais":10.50,"status":"normal","dispositivo":"esp32"}
+ *
+ * Arquitetura de Telemetria:
+ *   Sensor YF-S201 (GPIO 4) -> ESP32 (Wi-Fi STA + HTTPS + NTP + Buffer Circular)
+ *   -> Supabase RPC (public.ingest_telemetria_wifi) -> PostgreSQL + Realtime
+ *
+ * Pinout recomendado:
+ *   - VCC (Vermelho) -> VIN / 5V
+ *   - GND (Preto)    -> GND
+ *   - Sinal (Amarelo)-> GPIO 4 (com divisor resistivo 5V -> 3.3V)
+ *
+ * Antes de compilar na Arduino IDE:
+ *   1. Copie "config.example.h" para "config.h" na mesma pasta deste .ino.
+ *   2. Preencha WIFI_SSID, WIFI_PASS, SUPABASE_URL, SUPABASE_ANON_KEY e DEVICE_INGEST_TOKEN.
  * ==============================================================================
  */
 
 #include <Arduino.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <time.h>
 
-// Definição de Pinos
-// GPIO 4 é recomendado no ESP32 por não interferir com pinos de boot (strapping pins)
-const uint8_t SENSOR_PIN = 4;
+#if __has_include("config.h")
+  #include "config.h"
+#else
+  #error "Arquivo config.h nao encontrado! Copie firmware/config.example.h para firmware/config.h e configure suas credenciais."
+#endif
 
-// Parâmetros de Calibração (ajustáveis conforme o modelo de sensor)
-// YF-S201: tipicamente 7.5; TF-S201: tipicamente 5.5
-const float FATOR_CALIBRACAO = 7.5; 
+// ==============================================================================
+// CONTAGEM DE PULSOS POR INTERRUPÇÃO (IRAM + SPINLOCK)
+// ==============================================================================
+volatile uint32_t pulseCounter = 0;
+portMUX_TYPE pulseSpinlock = portMUX_INITIALIZER_UNLOCKED;
 
-// Variáveis de Contagem de Pulsos (compartilhadas com a ISR)
-volatile uint32_t contadorPulsos = 0;
-portMUX_TYPE spinlockPulsos = portMUX_INITIALIZER_UNLOCKED;
-
-// Variáveis de Tempo e Acumulação de Volume
-unsigned long tempoAnteriorMs = 0;
-float volumeAcumuladoLitros = 0.0;
-
-// ISR (Interrupt Service Routine) executada a cada pulso do sensor
-void IRAM_ATTR tratarPulsoVazao() {
-  portENTER_CRITICAL_ISR(&spinlockPulsos);
-  contadorPulsos++;
-  portEXIT_CRITICAL_ISR(&spinlockPulsos);
+void IRAM_ATTR onFlowPulse() {
+  portENTER_CRITICAL_ISR(&pulseSpinlock);
+  pulseCounter++;
+  portEXIT_CRITICAL_ISR(&pulseSpinlock);
 }
 
+// ==============================================================================
+// FILA CIRCULAR EM RAM PARA REENVIO AUTOMÁTICO EM FALHAS DE REDE
+// ==============================================================================
+struct TelemetrySample {
+  float flowRateLmin;
+  float totalLiters;
+  char status[24];
+  char timestampIso[32];
+  uint8_t retries;
+};
+
+static const size_t RETRY_QUEUE_CAPACITY = 60;
+static TelemetrySample retryQueue[RETRY_QUEUE_CAPACITY];
+static size_t queueHead = 0;
+static size_t queueTail = 0;
+static size_t queueCount = 0;
+
+bool enqueueSample(const TelemetrySample& sample) {
+  if (queueCount == RETRY_QUEUE_CAPACITY) {
+    // Descarta a amostra mais antiga para preservar as medições mais recentes
+    queueHead = (queueHead + 1) % RETRY_QUEUE_CAPACITY;
+    queueCount--;
+  }
+  retryQueue[queueTail] = sample;
+  queueTail = (queueTail + 1) % RETRY_QUEUE_CAPACITY;
+  queueCount++;
+  return true;
+}
+
+bool peekSample(TelemetrySample& out) {
+  if (queueCount == 0) return false;
+  out = retryQueue[queueHead];
+  return true;
+}
+
+void popSample() {
+  if (queueCount == 0) return;
+  queueHead = (queueHead + 1) % RETRY_QUEUE_CAPACITY;
+  queueCount--;
+}
+
+// ==============================================================================
+// ESTADO WI-FI, RECONEXÃO NÃO-BLOQUEANTE E SINCRONIA NTP
+// ==============================================================================
+static char deviceMacId[24] = {0};
+static float totalLitersAccumulated = 0.0f;
+static unsigned long lastSampleMillis = 0;
+static unsigned long lastSuccessfulSendMillis = 0;
+static unsigned long lastWifiAttemptMillis = 0;
+static unsigned long wifiRetryBackoffMs = 2000UL;
+static bool wifiBeginCalled = false;
+static bool ntpConfigured = false;
+static wl_status_t lastLoggedWifiStatus = WL_IDLE_STATUS;
+
+void formatUtcTimestamp(char* buffer, size_t len) {
+  struct tm timeinfo;
+  if (getLocalTime(&timeinfo, 10) && timeinfo.tm_year >= (2024 - 1900)) {
+    strftime(buffer, len, "%Y-%m-%dT%H:%M:%SZ", &timeinfo);
+  } else {
+    buffer[0] = '\0';
+  }
+}
+
+void sanitizeJsonString(const char* src, char* dst, size_t dstLen) {
+  size_t j = 0;
+  if (!src || dstLen == 0) return;
+  for (size_t i = 0; src[i] != '\0' && j + 1 < dstLen; i++) {
+    char c = src[i];
+    if (c == '"' || c == '\\' || (uint8_t)c < 0x20) {
+      dst[j++] = '_';
+    } else {
+      dst[j++] = c;
+    }
+  }
+  dst[j] = '\0';
+}
+
+void manageWifiConnection(unsigned long nowMs) {
+  wl_status_t status = WiFi.status();
+
+  if (status != lastLoggedWifiStatus) {
+    lastLoggedWifiStatus = status;
+    if (status == WL_CONNECTED) {
+      wifiRetryBackoffMs = 2000UL;
+      Serial.printf("[SGH-WIFI] Conectado em \"%s\" | IP: %s | RSSI: %d dBm | ID: %s\n",
+                    WiFi.SSID().c_str(),
+                    WiFi.localIP().toString().c_str(),
+                    WiFi.RSSI(),
+                    deviceMacId);
+      if (!ntpConfigured) {
+        configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+        ntpConfigured = true;
+      }
+    } else if (wifiBeginCalled) {
+      Serial.printf("[SGH-WIFI] Conexao Wi-Fi perdida (status=%d). Reconexao automatica agendada...\n", (int)status);
+    }
+  }
+
+  if (status == WL_CONNECTED) {
+    return;
+  }
+
+  if (!wifiBeginCalled || (nowMs - lastWifiAttemptMillis) >= wifiRetryBackoffMs) {
+    lastWifiAttemptMillis = nowMs;
+    wifiBeginCalled = true;
+    Serial.printf("[SGH-WIFI] Conectando a rede \"%s\" (backoff %lu ms)...\n", WIFI_SSID, wifiRetryBackoffMs);
+    WiFi.disconnect(false, false);
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+
+    if (wifiRetryBackoffMs < 30000UL) {
+      wifiRetryBackoffMs = min(30000UL, wifiRetryBackoffMs * 2UL);
+    }
+  }
+}
+
+// ==============================================================================
+// ENVIO HTTPS PARA SUPABASE RPC (SEM BLOQUEAR CONTAGEM DE PULSOS)
+// ==============================================================================
+enum SendOutcome {
+  SEND_OK,
+  SEND_RETRY,
+  SEND_DROP
+};
+
+SendOutcome sendSampleToSupabase(const TelemetrySample& sample) {
+  if (WiFi.status() != WL_CONNECTED) {
+    return SEND_RETRY;
+  }
+
+  char cleanSsid[64];
+  char cleanName[80];
+  char cleanIp[32];
+  sanitizeJsonString(WiFi.SSID().c_str(), cleanSsid, sizeof(cleanSsid));
+  sanitizeJsonString(DEVICE_NAME, cleanName, sizeof(cleanName));
+  sanitizeJsonString(WiFi.localIP().toString().c_str(), cleanIp, sizeof(cleanIp));
+
+  char endpoint[256];
+  snprintf(endpoint, sizeof(endpoint), "%s/rest/v1/rpc/ingest_telemetria_wifi", SUPABASE_URL);
+
+  char tsJsonField[56];
+  if (sample.timestampIso[0] != '\0') {
+    snprintf(tsJsonField, sizeof(tsJsonField), "\"%s\"", sample.timestampIso);
+  } else {
+    snprintf(tsJsonField, sizeof(tsJsonField), "null");
+  }
+
+  char payload[768];
+  snprintf(
+    payload,
+    sizeof(payload),
+    "{\"p_device_token\":\"%s\",\"p_device_id\":\"%s\",\"p_device_name\":\"%s\","
+    "\"p_vazao_lmin\":%.2f,\"p_litros_totais\":%.2f,\"p_status\":\"%s\","
+    "\"p_ssid\":\"%s\",\"p_rssi\":%d,\"p_ip_local\":\"%s\","
+    "\"p_firmware\":\"%s\",\"p_timestamp\":%s}",
+    DEVICE_INGEST_TOKEN,
+    deviceMacId,
+    cleanName,
+    sample.flowRateLmin,
+    sample.totalLiters,
+    sample.status,
+    cleanSsid,
+    WiFi.RSSI(),
+    cleanIp,
+    FIRMWARE_VERSION,
+    tsJsonField
+  );
+
+  WiFiClientSecure client;
+  client.setInsecure();
+
+  HTTPClient http;
+  http.setConnectTimeout(4000);
+  http.setTimeout(5000);
+
+  if (!http.begin(client, endpoint)) {
+    Serial.println("[SGH-SUPABASE] Falha ao iniciar sessao HTTPS.");
+    return SEND_RETRY;
+  }
+
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("apikey", SUPABASE_ANON_KEY);
+  http.addHeader("Authorization", String("Bearer ") + SUPABASE_ANON_KEY);
+
+  int httpCode = http.POST((uint8_t*)payload, strlen(payload));
+  String responseBody = http.getString();
+  http.end();
+
+  if (httpCode >= 200 && httpCode < 300) {
+    lastSuccessfulSendMillis = millis();
+    Serial.printf("[SGH-SUPABASE] Sync OK (HTTP %d) | Vazao: %.2f L/min | Total: %.2f L | Fila: %u\n",
+                  httpCode, sample.flowRateLmin, sample.totalLiters, (unsigned int)queueCount);
+    return SEND_OK;
+  }
+
+  if (httpCode == 400 || httpCode == 401 || httpCode == 403 || httpCode == 404) {
+    Serial.printf("[SGH-SUPABASE] Erro permanente HTTP %d: %s\n", httpCode, responseBody.c_str());
+    return SEND_DROP;
+  }
+
+  Serial.printf("[SGH-SUPABASE] Falha temporaria (HTTP %d: %s). Amostra mantida na fila.\n",
+                httpCode, http.errorToString(httpCode).c_str());
+  return SEND_RETRY;
+}
+
+void flushRetryQueue() {
+  if (WiFi.status() != WL_CONNECTED || queueCount == 0) {
+    return;
+  }
+
+  // Envia no máximo 3 amostras pendentes por ciclo para manter loop responsivo
+  for (int i = 0; i < 3 && queueCount > 0; i++) {
+    TelemetrySample pending;
+    if (!peekSample(pending)) break;
+
+    SendOutcome outcome = sendSampleToSupabase(pending);
+    if (outcome == SEND_OK || outcome == SEND_DROP) {
+      popSample();
+    } else {
+      retryQueue[queueHead].retries++;
+      if (retryQueue[queueHead].retries >= 10) {
+        popSample();
+      }
+      break;
+    }
+  }
+}
+
+// ==============================================================================
+// SETUP E LOOP PRINCIPAL
+// ==============================================================================
 void setup() {
-  // Inicialização da porta serial com baud rate estrito de 115200 bps
   Serial.begin(115200);
-  
-  // Pequena pausa para estabilização do hardware e da interface serial
   delay(100);
 
-  // Configuração do pino do sensor como entrada com pull-up interno (saída Open Collector do YF-S201)
+  WiFi.mode(WIFI_STA);
+  WiFi.persistent(false);
+  WiFi.setAutoReconnect(true);
+
+  String mac = WiFi.macAddress();
+  snprintf(deviceMacId, sizeof(deviceMacId), "%s", mac.c_str());
+
   pinMode(SENSOR_PIN, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(SENSOR_PIN), onFlowPulse, FALLING);
 
-  // Anexa interrupção na borda de descida (FALLING) dos pulsos do rotor magnético
-  attachInterrupt(digitalPinToInterrupt(SENSOR_PIN), tratarPulsoVazao, FALLING);
+  lastSampleMillis = millis();
+  lastSuccessfulSendMillis = millis();
 
-  tempoAnteriorMs = millis();
+  Serial.println("\n[SGH] ESP32 Wi-Fi + Supabase inicializado.");
+  Serial.printf("[SGH] Device ID (MAC): %s\n", deviceMacId);
+  manageWifiConnection(millis());
 }
 
 void loop() {
-  unsigned long tempoAtualMs = millis();
-  unsigned long deltaTempoMs = tempoAtualMs - tempoAnteriorMs;
+  unsigned long nowMs = millis();
 
-  // Processa a leitura exatamente a cada 1000 milissegundos (1 segundo)
-  if (deltaTempoMs >= 1000) {
-    uint32_t pulsosNoIntervalo = 0;
+  // Mantém Wi-Fi conectado sem travar o loop
+  manageWifiConnection(nowMs);
 
-    // Seção crítica para leitura e reset atômico do contador de pulsos
-    portENTER_CRITICAL(&spinlockPulsos);
-    pulsosNoIntervalo = contadorPulsos;
-    contadorPulsos = 0;
-    portEXIT_CRITICAL(&spinlockPulsos);
+  unsigned long elapsedMs = nowMs - lastSampleMillis;
+  if (elapsedMs >= SEND_INTERVAL_MS) {
+    uint32_t pulses = 0;
+    portENTER_CRITICAL(&pulseSpinlock);
+    pulses = pulseCounter;
+    pulseCounter = 0;
+    portEXIT_CRITICAL(&pulseSpinlock);
 
-    tempoAnteriorMs = tempoAtualMs;
+    lastSampleMillis = nowMs;
 
-    // Cálculo exato da frequência em Hertz considerando o delta de tempo real
-    float deltaSegundos = (float)deltaTempoMs / 1000.0;
-    float frequenciaHz = (float)pulsosNoIntervalo / deltaSegundos;
+    float deltaSec = (float)elapsedMs / 1000.0f;
+    float freqHz = deltaSec > 0.0f ? ((float)pulses / deltaSec) : 0.0f;
+    float flowRateLmin = freqHz > 0.0f ? (freqHz / CALIBRATION_FACTOR) : 0.0f;
 
-    // Cálculo da vazão instantânea em Litros por Minuto:
-    // Q (L/min) = Frequência [Hz] / Fator de Calibração (YF-S201: 7.5 Hz por L/min)
-    float vazaoLmin = 0.0;
-    if (frequenciaHz > 0.0) {
-      vazaoLmin = frequenciaHz / FATOR_CALIBRACAO;
+    // Filtro contra 1 pulso espúrio residual
+    if (pulses <= 1 && flowRateLmin < 0.15f) {
+      flowRateLmin = 0.0f;
     }
 
-    // Filtro contra ruído residual mínimo (ex: flutuação de 1 pulso espúrio)
-    if (pulsosNoIntervalo <= 1 && vazaoLmin < 0.15) {
-      vazaoLmin = 0.0;
+    float incLiters = (flowRateLmin / 60.0f) * deltaSec;
+    totalLitersAccumulated += incLiters;
+
+    bool hasActiveFlow = flowRateLmin > 0.05f;
+    bool heartbeatDue = (nowMs - lastSuccessfulSendMillis) >= HEARTBEAT_INTERVAL_MS;
+
+    if (hasActiveFlow || heartbeatDue) {
+      TelemetrySample sample;
+      sample.flowRateLmin = flowRateLmin;
+      sample.totalLiters = totalLitersAccumulated;
+      snprintf(sample.status, sizeof(sample.status), "%s",
+               flowRateLmin > MAX_FLOW_ALERT_LMIN ? "alerta_fluxo_alto" : "normal");
+      formatUtcTimestamp(sample.timestampIso, sizeof(sample.timestampIso));
+      sample.retries = 0;
+
+      enqueueSample(sample);
+      flushRetryQueue();
+    } else if (queueCount > 0) {
+      flushRetryQueue();
     }
-
-    // Cálculo do volume incremental em litros no intervalo atual:
-    // Litros = (Vazão L/min / 60) * deltaSegundos
-    float litrosIncrementais = (vazaoLmin / 60.0) * deltaSegundos;
-    volumeAcumuladoLitros += litrosIncrementais;
-
-    // Determinação do status do fluxo
-    const char* statusStr = "normal";
-    if (vazaoLmin > 30.0) {
-      statusStr = "alerta_fluxo_alto";
-    }
-
-    // Envio estrito da linha JSON sem caracteres estranhos ou mensagens extras
-    // Exemplo: {"vazao_lmin":3.46,"litros_totais":10.50,"status":"normal","dispositivo":"esp32"}
-    Serial.print("{\"vazao_lmin\":");
-    Serial.print(vazaoLmin, 2);
-    Serial.print(",\"litros_totais\":");
-    Serial.print(volumeAcumuladoLitros, 2);
-    Serial.print(",\"status\":\"");
-    Serial.print(statusStr);
-    Serial.println("\",\"dispositivo\":\"esp32\"}");
   }
 }

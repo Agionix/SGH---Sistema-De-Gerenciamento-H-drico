@@ -4,6 +4,7 @@ import {
   insertAlert,
   insertSystemEvent
 } from '../database/db.js';
+import { config } from '../config/index.js';
 
 export interface AlertNotification {
   tipo: string;
@@ -17,20 +18,19 @@ export class LeakDetectorService {
   private continuousFlowAlertFired: boolean = false;
   private inactiveHoursAlertFired: boolean = false;
   private lastFlowRate: number = 0;
-  private lastReadingTimestampMs: number = Date.now();
 
   /**
-   * Avalia a leitura recebida e identifica anomalias ou vazamentos
+   * Avalia a leitura recebida via Wi-Fi e identifica anomalias ou vazamentos
    */
   public async evaluateReading(
     vazaoLmin: number,
-    timestampIso: string = new Date().toISOString()
+    timestampIso: string = new Date().toISOString(),
+    dispositivoId: number | null = null
   ): Promise<AlertNotification[]> {
     const alertsToTrigger: AlertNotification[] = [];
     const nowMs = Date.now();
     const currentDate = new Date(timestampIso);
 
-    // Carrega regras configuradas no banco Supabase
     const [rawMaxVazao, rawLimiteMin, rawHoraIni, rawHoraFim] = await Promise.all([
       getConfigValue('vazao_maxima_lmin'),
       getConfigValue('tempo_fluxo_continuo_min'),
@@ -38,8 +38,8 @@ export class LeakDetectorService {
       getConfigValue('horario_inativo_fim')
     ]);
 
-    const cfgMaxVazao = Number(rawMaxVazao || 30.0);
-    const cfgLimiteMin = Number(rawLimiteMin || 45);
+    const cfgMaxVazao = Number(rawMaxVazao ?? config.defaultMaxFlowLmin);
+    const cfgLimiteMin = Number(rawLimiteMin ?? config.defaultContinuousFlowLimitMin);
     const cfgHoraIni = rawHoraIni || '01:00';
     const cfgHoraFim = rawHoraFim || '05:00';
 
@@ -53,8 +53,8 @@ export class LeakDetectorService {
       });
     }
 
-    // 2. REGRA: Vazão contínua prolongada (ex: torneira esquecida aberta ou vazamento oculto)
-    const thresholdFlow = 0.3; // Vazões acima de 0.3 L/min contam como fluxo contínuo
+    // 2. REGRA: Vazão contínua prolongada
+    const thresholdFlow = 0.3;
     if (vazaoLmin >= thresholdFlow) {
       if (this.flowStartTimeMs === null) {
         this.flowStartTimeMs = nowMs;
@@ -72,7 +72,6 @@ export class LeakDetectorService {
         }
       }
     } else {
-      // Fluxo parou normalmente (vazão < threshold)
       this.flowStartTimeMs = null;
       this.continuousFlowAlertFired = false;
     }
@@ -91,7 +90,6 @@ export class LeakDetectorService {
     if (startMinutesOfDay <= endMinutesOfDay) {
       isInactiveWindow = currentMinutesOfDay >= startMinutesOfDay && currentMinutesOfDay <= endMinutesOfDay;
     } else {
-      // Janela que passa da meia-noite (ex: 23:00 até 05:00)
       isInactiveWindow = currentMinutesOfDay >= startMinutesOfDay || currentMinutesOfDay <= endMinutesOfDay;
     }
 
@@ -109,7 +107,7 @@ export class LeakDetectorService {
       this.inactiveHoursAlertFired = false;
     }
 
-    // 4. REGRA: Queda brusca atípica após pico (golpe de aríete / anomalia de pressão)
+    // 4. REGRA: Queda brusca atípica após pico
     if (this.lastFlowRate > 22.0 && vazaoLmin === 0.0) {
       alertsToTrigger.push({
         tipo: 'QUEDA_BRUSCA_FLUXO',
@@ -120,20 +118,15 @@ export class LeakDetectorService {
     }
 
     this.lastFlowRate = vazaoLmin;
-    this.lastReadingTimestampMs = nowMs;
 
-    // Registra os alertas encontrados no banco de dados Supabase
     for (const alert of alertsToTrigger) {
-      await this.recordAlertInDatabase(alert);
+      await this.recordAlertInDatabase(alert, dispositivoId);
     }
 
     return alertsToTrigger;
   }
 
-  /**
-   * Grava alerta no banco evitando duplicações idênticas recentes
-   */
-  private async recordAlertInDatabase(alert: AlertNotification): Promise<void> {
+  private async recordAlertInDatabase(alert: AlertNotification, dispositivoId: number | null): Promise<void> {
     const nowIso = new Date().toISOString();
     const fiveMinAgoIso = new Date(Date.now() - 5 * 60 * 1000).toISOString();
 
@@ -146,27 +139,39 @@ export class LeakDetectorService {
         severidade: alert.severidade,
         descricao: alert.descricao,
         status: 'ativo',
-        valor_detectado: alert.valor_detectado
+        valor_detectado: alert.valor_detectado,
+        dispositivo_id: dispositivoId
       });
 
       await insertSystemEvent({
         timestamp: nowIso,
         tipo: 'ALERTA',
         mensagem: `[${alert.severidade.toUpperCase()}] ${alert.tipo}`,
-        detalhe: alert.descricao
+        detalhe: alert.descricao,
+        dispositivo_id: dispositivoId
       });
     }
   }
 
   /**
-   * Avalia a saúde da conexão do sensor físico
+   * Avalia a saúde da conexão do sensor com base no timestamp real da última comunicação Wi-Fi
    */
-  public checkSensorHealth(isConnectedSerial: boolean): 'normal' | 'atencao' | 'desconectado' {
-    if (!isConnectedSerial) {
+  public evaluateConnectionHealth(
+    lastCommunicationIso: string | null,
+    offlineTimeoutSec: number = config.deviceOfflineTimeoutSec
+  ): 'normal' | 'atencao' | 'desconectado' {
+    if (!lastCommunicationIso) {
       return 'desconectado';
     }
-    const elapsedSinceLastReading = Date.now() - this.lastReadingTimestampMs;
-    if (elapsedSinceLastReading > 6000) {
+    const lastMs = Date.parse(lastCommunicationIso);
+    if (Number.isNaN(lastMs)) {
+      return 'desconectado';
+    }
+    const elapsedSec = (Date.now() - lastMs) / 1000;
+    if (elapsedSec > offlineTimeoutSec) {
+      return 'desconectado';
+    }
+    if (elapsedSec > Math.max(5, offlineTimeoutSec * 0.6)) {
       return 'atencao';
     }
     return 'normal';

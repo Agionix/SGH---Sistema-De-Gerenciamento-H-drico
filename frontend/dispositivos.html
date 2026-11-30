@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>SGH — Configuração & Monitor Serial USB (ESP32 / Arduino)</title>
+  <title>SGH — Central ESP32 Wi-Fi & Supabase</title>
   <link rel="icon" type="image/svg+xml" href="/assets/aistudio/SGH_LOGO_0f3cc3b4.svg">
   <link rel="stylesheet" href="./css/style.css">
   <script>
@@ -19,31 +19,31 @@
   </script>
 </head>
 <body>
-  <!-- Cabeçalho Externo -->
+  <!-- Cabeçalho -->
   <header class="app-header">
     <div class="header-container">
       <div class="brand-section">
-        <a href="/login.html" style="display: flex; align-items: center; gap: 0.75rem; text-decoration: none; color: inherit;">
+        <a href="/dashboard.html" style="display: flex; align-items: center; gap: 0.75rem; text-decoration: none; color: inherit;">
           <div class="brand-logo-wrap">
             <img src="/assets/aistudio/SGH_LOGO_0f3cc3b4.svg" alt="Logo SGH" class="sgh-logo-img brand-logo-img">
           </div>
           <div>
-            <div class="brand-title">SGH <span>Hardware & Serial</span></div>
-            <div class="brand-sub">Gerenciador de Conexão USB & Wi-Fi (Sem Exigir Login)</div>
+            <div class="brand-title">SGH <span>Wi-Fi & Supabase</span></div>
+            <div class="brand-sub">Gerenciamento de ESP32 Wi-Fi, Tokens e Telemetria em Tempo Real</div>
           </div>
         </a>
       </div>
 
       <div class="header-status-group">
-        <a href="/dispositivos.html" target="_blank" rel="noopener" class="btn-secondary" title="Abrir em aba independente para acesso total à porta USB">
-          Abrir em Nova Aba ↗
-        </a>
-        <a href="/login.html" class="btn-secondary">
-          Ir para Login
-        </a>
+        <div class="status-pill" id="realtimePill" title="Estado do Supabase Realtime">
+          <span class="status-dot disconnected" id="realtimeDot"></span>
+          <span id="realtimeText">Conectando...</span>
+        </div>
+
         <a href="/dashboard.html" class="btn-primary">
-          Dashboard &rarr;
+          &larr; Dashboard
         </a>
+
         <button type="button" id="btnToggleTheme" class="btn-icon" title="Alternar modo escuro" aria-label="Alternar modo escuro">
           <svg class="theme-icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="display: none;">
             <circle cx="12" cy="12" r="5"></circle>
@@ -60,173 +60,168 @@
             <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
           </svg>
         </button>
+
+        <button type="button" id="btnLogout" class="btn-icon" title="Sair da Sessão" aria-label="Encerrar sessão">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+            <polyline points="16 17 21 12 16 7"></polyline>
+            <line x1="21" y1="12" x2="9" y2="12"></line>
+          </svg>
+        </button>
       </div>
     </div>
   </header>
 
   <main class="device-page-container">
-
-    <!-- Banner de Orientação para Usuários em Iframe -->
-    <div class="iframe-notice-banner" id="iframeNoticeBanner">
-      <div style="display: flex; align-items: center; gap: 0.6rem;">
-        <span style="font-size: 1.15rem;">💡</span>
-        <div style="font-size: 0.85rem; color: var(--text-secondary);">
-          <strong style="color: var(--text-main);">Dica para Cabo USB:</strong> Para o Chrome ou Edge se conectar diretamente à porta física <code>COM3</code> sem restrições de permissão, você também pode abrir esta tela em uma aba dedicada.
-        </div>
-      </div>
-      <a href="/dispositivos.html" target="_blank" rel="noopener" class="btn-primary" style="font-size: 0.8rem; padding: 0.4rem 0.85rem;">
-        Abrir em Nova Aba ↗
-      </a>
-    </div>
-
-    <!-- Alerta de Erro de Conexão (Visível apenas se houver falha) -->
+    <!-- Banner de Erro Real (Oculto quando operacional) -->
     <div class="error-callout" id="connectionErrorBanner">
-      <span style="font-size: 1.25rem;">⚠️</span>
+      <span style="font-size: 1.15rem;">!</span>
       <div>
-        <div style="font-weight: 700; font-size: 0.875rem; color: var(--danger);" id="errorBannerTitle">Falha na Porta USB</div>
+        <div style="font-weight: 700; font-size: 0.875rem; color: var(--danger);" id="errorBannerTitle">Erro de Sincronização</div>
         <div style="font-size: 0.825rem; color: var(--text-secondary); margin-top: 0.2rem;" id="errorBannerDesc"></div>
       </div>
     </div>
 
-    <!-- Card Principal: Status ao Vivo do Dispositivo -->
+    <!-- Card Principal: Estado Real do ESP32 Wi-Fi + Supabase -->
     <section class="device-hero-card">
       <div style="display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 1rem;">
         <div style="display: flex; align-items: center; gap: 0.75rem;">
           <div class="device-avatar-icon disconnected" id="heroDeviceIcon">
             <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <rect x="4" y="4" width="16" height="16" rx="2"></rect>
-              <rect x="9" y="9" width="6" height="6"></rect>
-              <line x1="9" y1="1" x2="9" y2="4"></line>
-              <line x1="15" y1="1" x2="15" y2="4"></line>
+              <path d="M5 12.55a11 11 0 0 1 14.08 0"></path>
+              <path d="M1.42 9a16 16 0 0 1 21.16 0"></path>
+              <path d="M8.53 16.11a6 6 0 0 1 6.95 0"></path>
+              <line x1="12" y1="20" x2="12.01" y2="20"></line>
             </svg>
           </div>
           <div>
             <h1 style="font-size: 1.25rem; font-weight: 700; letter-spacing: -0.025em; margin: 0;" id="heroDeviceTitle">
-              Aguardando Leitura do Dispositivo...
+              Consultando dispositivos ESP32 no Supabase...
             </h1>
             <p style="font-size: 0.825rem; color: var(--text-muted); margin: 3px 0 0;" id="heroDeviceSub">
-              Sensor YF-S201 • Suporta ESP32 (USB / Wi-Fi) e Arduino (Uno / Nano / Mega)
+              Telemetria exclusiva via Wi-Fi com persistência PostgreSQL e atualização Realtime.
             </p>
           </div>
         </div>
 
         <div style="display: flex; gap: 0.5rem; align-items: center;">
-          <span class="state-badge badge-danger" id="heroStatusBadge">Desconectado</span>
-          <button type="button" id="btnDisconnectAll" class="btn-secondary" style="font-size: 0.75rem; padding: 0.35rem 0.65rem;" title="Desconectar qualquer porta ativa">
-            Desconectar
+          <span class="state-badge badge-info" id="heroStatusBadge">Verificando</span>
+          <button type="button" id="btnRefreshDevices" class="btn-secondary" style="font-size: 0.75rem; padding: 0.35rem 0.65rem;">
+            Sincronizar Agora
           </button>
         </div>
       </div>
 
-      <!-- Métricas ao Vivo de Leitura do Sensor -->
+      <!-- Métricas Reais ao Vivo -->
       <div class="live-monitor-grid">
         <div class="live-monitor-item">
           <span style="font-size: 0.725rem; color: var(--text-muted); text-transform: uppercase; font-weight: 600; letter-spacing: 0.04em;">Vazão Instantânea</span>
-          <div class="live-monitor-val" id="liveFlowVal">0.00 <span style="font-size: 0.85rem; color: var(--text-muted); font-weight: 500;">L/min</span></div>
-          <span style="font-size: 0.75rem; color: var(--text-dim);" id="livePulseText">Aguardando dados...</span>
+          <div class="live-monitor-val" id="liveFlowVal">-- <span style="font-size: 0.85rem; color: var(--text-muted); font-weight: 500;">L/min</span></div>
+          <span style="font-size: 0.75rem; color: var(--text-dim);" id="livePulseText">--</span>
         </div>
 
         <div class="live-monitor-item">
-          <span style="font-size: 0.725rem; color: var(--text-muted); text-transform: uppercase; font-weight: 600; letter-spacing: 0.04em;">Porta / Conexão</span>
-          <div class="live-monitor-val" style="font-size: 1.15rem;" id="livePortVal">--</div>
-          <span style="font-size: 0.75rem; color: var(--text-dim);" id="liveBaudVal">115200 bps</span>
+          <span style="font-size: 0.725rem; color: var(--text-muted); text-transform: uppercase; font-weight: 600; letter-spacing: 0.04em;">Rede Wi-Fi & Sinal</span>
+          <div class="live-monitor-val" style="font-size: 1.05rem;" id="liveWifiVal">--</div>
+          <span style="font-size: 0.75rem; color: var(--text-dim);" id="liveIpVal">IP: --</span>
         </div>
 
         <div class="live-monitor-item">
-          <span style="font-size: 0.725rem; color: var(--text-muted); text-transform: uppercase; font-weight: 600; letter-spacing: 0.04em;">Volume Total Acumulado</span>
-          <div class="live-monitor-val" id="liveTotalVal">0.00 <span style="font-size: 0.85rem; color: var(--text-muted); font-weight: 500;">L</span></div>
-          <span style="font-size: 0.75rem; color: var(--text-dim);" id="liveLastTimeText">Sem leituras recentes</span>
+          <span style="font-size: 0.725rem; color: var(--text-muted); text-transform: uppercase; font-weight: 600; letter-spacing: 0.04em;">Volume Acumulado</span>
+          <div class="live-monitor-val" id="liveTotalVal">-- <span style="font-size: 0.85rem; color: var(--text-muted); font-weight: 500;">L</span></div>
+          <span style="font-size: 0.75rem; color: var(--text-dim);" id="liveLastTimeText">Sem comunicações</span>
         </div>
 
         <div class="live-monitor-item">
-          <span style="font-size: 0.725rem; color: var(--text-muted); text-transform: uppercase; font-weight: 600; letter-spacing: 0.04em;">Custo Estimado</span>
-          <div class="live-monitor-val" style="font-size: 1.25rem;" id="liveCostVal">R$ 0,00</div>
-          <span style="font-size: 0.75rem; color: var(--text-dim);">Tarifa R$ 4,50/m³</span>
+          <span style="font-size: 0.725rem; color: var(--text-muted); text-transform: uppercase; font-weight: 600; letter-spacing: 0.04em;">Custo & Tarifa Supabase</span>
+          <div class="live-monitor-val" style="font-size: 1.25rem;" id="liveCostVal">--</div>
+          <span style="font-size: 0.75rem; color: var(--text-dim);" id="liveTariffText">Tarifa: --</span>
         </div>
       </div>
     </section>
 
-    <!-- ABAS PRINCIPAIS: CONEXÃO USB | CÓDIGOS C++ | DÚVIDAS & INSTALAÇÃO -->
+    <!-- ABAS PRINCIPAIS -->
     <div class="mode-tab-bar">
-      <button type="button" id="tabNavConnect" class="mode-tab-btn active" style="display: flex; align-items: center; gap: 0.4rem;">
+      <button type="button" id="tabNavDevices" class="mode-tab-btn active" style="display: flex; align-items: center; gap: 0.4rem;">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <rect x="4" y="4" width="16" height="16" rx="2"></rect>
-          <path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"></path>
+          <path d="M5 12.55a11 11 0 0 1 14.08 0"></path>
+          <path d="M8.53 16.11a6 6 0 0 1 6.95 0"></path>
+          <line x1="12" y1="20" x2="12.01" y2="20"></line>
         </svg>
-        1. Conexão USB & Terminal
+        1. Dispositivos Wi-Fi & Stream Realtime
       </button>
 
-      <button type="button" id="tabNavCodes" class="mode-tab-btn" style="display: flex; align-items: center; gap: 0.4rem;">
+      <button type="button" id="tabNavFirmware" class="mode-tab-btn" style="display: flex; align-items: center; gap: 0.4rem;">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <polyline points="16 18 22 12 16 6"></polyline>
           <polyline points="8 6 2 12 8 18"></polyline>
         </svg>
-        2. Códigos C++ Zero-Erro (Arduino & ESP32)
+        2. Firmware ESP32 Wi-Fi & config.h
       </button>
 
-      <button type="button" id="tabNavFaq" class="mode-tab-btn" style="display: flex; align-items: center; gap: 0.4rem;">
+      <button type="button" id="tabNavGuide" class="mode-tab-btn" style="display: flex; align-items: center; gap: 0.4rem;">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <circle cx="12" cy="12" r="10"></circle>
           <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path>
           <line x1="12" y1="17" x2="12.01" y2="17"></line>
         </svg>
-        3. Dúvidas & Guia de Instalação
+        3. Pinos, Rede Wi-Fi & Supabase RLS
       </button>
     </div>
 
     <!-- ===================================================================== -->
-    <!-- ABA 1: CONEXÃO USB, MONITOR SERIAL E SERVIDOR -->
+    <!-- ABA 1: DISPOSITIVOS REGISTRADOS, TOKEN E STREAM REALTIME -->
     <!-- ===================================================================== -->
-    <div id="panelConnect">
-      <!-- MODO 1: CONEXÃO NATIVA WEB SERIAL (DIRETO DO NAVEGADOR PARA O CABO USB) -->
+    <div id="panelDevices">
+      <!-- Autenticação do ESP32 (Token Wi-Fi) -->
       <section class="selection-box" style="margin-bottom: 1.5rem;">
-        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem; margin-bottom: 0.75rem;">
-          <h2 style="font-size: 1.15rem; font-weight: 700; letter-spacing: -0.02em; margin: 0; display: flex; align-items: center; gap: 0.5rem; color: var(--text-main);">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <rect x="4" y="4" width="16" height="16" rx="2"></rect>
-              <path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"></path>
-            </svg>
-            Conectar via Cabo USB (Chrome / Edge / Opera)
-          </h2>
-          <span class="state-badge badge-normal" id="webSerialBrowserBadge">Navegador Compatível</span>
-        </div>
-
-        <p style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 1rem; line-height: 1.5;">
-          Conecte o cabo USB do seu <strong>ESP32</strong> ou <strong>Arduino</strong> ao computador e clique no botão abaixo.
-          O navegador solicitará a seleção da porta física (ex: <code>Silicon Labs CP2102</code>, <code>CH340</code> ou <code>COM3</code>).
-        </p>
-
-        <div style="display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap;">
-          <div style="display: flex; align-items: center; gap: 0.5rem;">
-            <label for="webSerialBaudSelect" style="font-size: 0.8rem; color: var(--text-muted); font-weight: 600;">Baud Rate:</label>
-            <select id="webSerialBaudSelect" class="form-input" style="width: auto; padding: 0.5rem 0.75rem; font-size: 0.85rem;">
-              <option value="115200" selected>115200 bps (Padrão ESP32 & Arduino SGH)</option>
-              <option value="9600">9600 bps (Arduino Básico)</option>
-              <option value="57600">57600 bps</option>
-            </select>
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem; margin-bottom: 0.65rem;">
+          <div>
+            <h2 style="font-size: 1.05rem; font-weight: 700; margin: 0; color: var(--text-main);">
+              Autenticação do ESP32 (DEVICE_INGEST_TOKEN)
+            </h2>
+            <p style="font-size: 0.825rem; color: var(--text-muted); margin: 0.25rem 0 0;">
+              O ESP32 envia telemetria diretamente ao Supabase usando a chave pública <code>anon</code> + este token validado por SHA-256 no PostgreSQL.
+            </p>
           </div>
-
-          <button type="button" id="btnWebSerialConnect" class="btn-primary" style="padding: 0.65rem 1.15rem; font-size: 0.9rem; font-weight: 600; display: flex; align-items: center; gap: 0.5rem;">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <polyline points="16 18 22 12 16 6"></polyline>
-              <polyline points="8 6 2 12 8 18"></polyline>
-            </svg>
-            Conectar via Cabo USB (Web Serial)
-          </button>
-
-          <button type="button" id="btnWebSerialDisconnect" class="btn-secondary" style="padding: 0.65rem 1rem; font-size: 0.85rem; display: none;">
-            Desconectar USB
-          </button>
-
-          <button type="button" id="btnQuickTestReading" class="btn-secondary" style="padding: 0.65rem 1rem; font-size: 0.85rem;" title="Simula a chegada imediata da linha informada">
-            ▶ Testar Leitura Imediata
-          </button>
+          <div style="display: flex; align-items: center; gap: 0.5rem;">
+            <span class="state-badge badge-info" id="tokenStatusBadge">Verificando...</span>
+            <button type="button" id="btnRotateToken" class="btn-primary" style="font-size: 0.825rem;">
+              Gerar / Rotacionar Token
+            </button>
+          </div>
         </div>
 
-        <div id="webSerialFeedback" style="margin-top: 0.75rem; font-size: 0.85rem; min-height: 1.2rem;"></div>
+        <div id="generatedTokenBox" style="display: none; margin-top: 0.75rem; background: var(--bg-subtle); border: 1px solid var(--border-strong); border-radius: var(--radius-sm); padding: 0.75rem 1rem;">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; flex-wrap: wrap;">
+            <div style="font-size: 0.8rem; color: var(--text-main);">
+              <strong>Novo token gerado (exibido apenas uma vez):</strong>
+              <code id="generatedTokenValue" style="display: block; margin-top: 0.35rem; font-family: var(--font-mono); word-break: break-all;"></code>
+            </div>
+            <button type="button" id="btnCopyToken" class="btn-secondary" style="font-size: 0.75rem;">
+              Copiar Token
+            </button>
+          </div>
+        </div>
       </section>
 
-      <!-- MONITOR SERIAL TERMINAL AO VIVO (IGUAL AO ARDUINO IDE) -->
+      <!-- Dispositivos Cadastrados no Supabase -->
+      <section class="selection-box" style="margin-bottom: 1.5rem;">
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.85rem;">
+          <h2 style="font-size: 1.05rem; font-weight: 700; margin: 0; color: var(--text-main);">
+            Placas ESP32 Registradas no Supabase
+          </h2>
+          <span style="font-size: 0.775rem; color: var(--text-muted);" id="devicesCountLabel">0 dispositivos</span>
+        </div>
+
+        <div id="registeredDevicesList" style="display: flex; flex-direction: column; gap: 0.65rem;">
+          <div style="padding: 1rem; text-align: center; color: var(--text-muted); font-size: 0.85rem;">
+            Carregando dispositivos ESP32 do Supabase...
+          </div>
+        </div>
+      </section>
+
+      <!-- Stream em Tempo Real do Supabase Realtime -->
       <section class="terminal-section">
         <div class="terminal-header">
           <div class="terminal-title">
@@ -234,594 +229,105 @@
               <polyline points="4 17 10 11 4 5"></polyline>
               <line x1="12" y1="19" x2="20" y2="19"></line>
             </svg>
-            Monitor Serial em Tempo Real
+            Stream de Eventos Wi-Fi (Supabase Realtime)
           </div>
 
           <div style="display: flex; gap: 0.75rem; align-items: center; font-size: 0.75rem;">
             <label style="display: flex; align-items: center; gap: 0.35rem; color: var(--text-muted); cursor: pointer;">
               <input type="checkbox" id="chkAutoScroll" checked> Auto-rolagem
             </label>
-            <label style="display: flex; align-items: center; gap: 0.35rem; color: var(--text-muted); cursor: pointer;">
-              <input type="checkbox" id="chkShowTimestamp" checked> Timestamps
-            </label>
-            <button type="button" id="btnClearTerminal" class="btn-secondary" style="font-size: 0.7rem; padding: 0.25rem 0.5rem;">
+            <button type="button" id="btnClearStream" class="btn-secondary" style="font-size: 0.7rem; padding: 0.25rem 0.5rem;">
               Limpar
             </button>
-            <button type="button" id="btnCopyTerminal" class="btn-secondary" style="font-size: 0.7rem; padding: 0.25rem 0.5rem;">
-              Copiar Log
-            </button>
           </div>
         </div>
 
-        <div class="terminal-body" id="serialTerminalBody">
-          <div class="terminal-line" style="color: #64748b;">
-            [SISTEMA] Monitor Serial SGH pronto. Conecte o ESP32 ou Arduino via USB acima para visualizar a telemetria ao vivo.
+        <div class="terminal-body" id="wifiStreamBody">
+          <div class="terminal-line" style="color: #94a3b8;">
+            [SUPABASE] Aguardando eventos reais da tabela leituras e dispositivos via Realtime...
           </div>
-        </div>
-
-        <!-- Barra de Envio / Teste Manual de Linhas de Telemetria -->
-        <form id="formManualInject" class="terminal-footer">
-          <span style="font-size: 0.75rem; color: var(--text-muted); white-space: nowrap;">Linha Serial / Payload:</span>
-          <input type="text" id="inputManualLine" class="form-input" style="flex: 1; min-width: 280px; padding: 0.45rem 0.75rem; font-size: 0.8rem; font-family: var(--font-mono);" placeholder='Ex: {"vazao_lmin":0.00,"litros_totais":2.84,"status":"normal","dispositivo":"esp32"}' value='{"vazao_lmin":0.00,"litros_totais":2.84,"status":"normal","dispositivo":"esp32"}'>
-          <button type="submit" class="btn-primary" style="white-space: nowrap; font-size: 0.8rem; padding: 0.45rem 0.85rem;">
-            Injetar Leitura
-          </button>
-        </form>
-      </section>
-
-      <!-- MODO 2: CONEXÃO VIA WI-FI PARA ESP32 (SEM CABO USB!) -->
-      <section class="selection-box" style="margin-bottom: 1.5rem;">
-        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.5rem;">
-          <h3 style="font-size: 1.05rem; font-weight: 700; letter-spacing: -0.015em; margin: 0; display: flex; align-items: center; gap: 0.5rem; color: var(--text-main);">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M5 12.55a11 11 0 0 1 14.08 0M1.42 9a16 16 0 0 1 21.16 0M8.53 16.11a6 6 0 0 1 6.95 0M12 20h.01"></path>
-            </svg>
-            Alternativa: Enviar Telemetria via Wi-Fi no ESP32 (Sem Cabo USB)
-          </h3>
-          <span class="state-badge badge-normal">Ideal para ESP32</span>
-        </div>
-
-        <p style="font-size: 0.825rem; color: var(--text-muted); line-height: 1.45; margin-bottom: 0.75rem;">
-          O seu <strong>ESP32 possui Wi-Fi integrado</strong> e pode enviar dados diretamente para o endpoint HTTP abaixo, eliminando cabos USB e bloqueios de porta COM do Windows:
-        </p>
-
-        <div style="background-color: var(--bg-subtle); border: 1px solid var(--border-color); border-radius: var(--radius-sm); padding: 0.75rem 1rem; font-size: 0.8rem; font-family: var(--font-mono); color: var(--text-main); overflow-x: auto;">
-          <code>// Endpoint de telemetria HTTP POST do SGH:
-<span id="dynamicApiUrl" style="color: var(--accent-primary); font-weight: 600;">http://localhost:3000</span>/api/telemetria/leitura</code>
         </div>
       </section>
-
-      <!-- MODO 3: AUTO-DETECÇÃO LOCAL & SELEÇÃO MANUAL DE PORTA (NODE.JS) -->
-      <div class="connection-modes-grid">
-        <!-- Coluna 1: Auto-Detecção Local do Servidor -->
-        <div class="selection-box">
-          <h3 style="font-size: 0.95rem; font-weight: 700; letter-spacing: -0.01em; margin-bottom: 0.4rem; display: flex; align-items: center; gap: 0.5rem;">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
-            </svg>
-            Auto-Detecção do Servidor
-          </h3>
-          <p style="font-size: 0.8rem; color: var(--text-muted); margin-bottom: 0.85rem;">
-            Varre as portas do computador através do serviço Node.js.
-          </p>
-
-          <button type="button" id="btnAutoDetectFull" class="btn-secondary" style="width: 100%; padding: 0.55rem; font-size: 0.825rem; font-weight: 600;">
-            Auto-Detectar Portas no PC
-          </button>
-
-          <div style="margin-top: 1rem;">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.4rem;">
-              <span style="font-size: 0.75rem; font-weight: 600; color: var(--text-muted);">Portas Detectadas:</span>
-              <button type="button" id="btnRefreshList" class="btn-secondary" style="font-size: 0.7rem; padding: 0.15rem 0.45rem;">Atualizar</button>
-            </div>
-            <div id="detectedDevicesList" style="display: flex; flex-direction: column; gap: 0.4rem;">
-              <div style="padding: 0.6rem; background-color: var(--bg-subtle); border-radius: var(--radius-sm); border: 1px solid var(--border-subtle); font-size: 0.75rem; color: var(--text-muted); text-align: center;">
-                Carregando portas do sistema...
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <!-- Coluna 2: Seleção Manual de Porta -->
-        <div class="selection-box">
-          <h3 style="font-size: 0.95rem; font-weight: 700; margin-bottom: 0.4rem; display: flex; align-items: center; gap: 0.5rem;">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <circle cx="12" cy="12" r="3"></circle>
-              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
-            </svg>
-            Seleção Manual de Porta (Servidor)
-          </h3>
-          <p style="font-size: 0.8rem; color: var(--text-muted); margin-bottom: 0.85rem;">
-            Selecione a porta serial para conexão direta pelo backend Node.js.
-          </p>
-
-          <form id="manualConnectForm" style="display: flex; flex-direction: column; gap: 0.65rem;">
-            <div>
-              <label class="form-label" for="selectPortPreset" style="font-size: 0.75rem;">Portas Predefinidas:</label>
-              <select id="selectPortPreset" class="form-input" style="font-size: 0.8rem; padding: 0.45rem;">
-                <option value="" disabled>-- Selecione uma porta --</option>
-                <optgroup label="Windows">
-                  <option value="COM1">COM1</option>
-                  <option value="COM2">COM2</option>
-                  <option value="COM3" selected>COM3 (Mais comum ESP32/Arduino)</option>
-                  <option value="COM4">COM4</option>
-                  <option value="COM5">COM5</option>
-                  <option value="COM6">COM6</option>
-                  <option value="COM7">COM7</option>
-                  <option value="COM8">COM8</option>
-                </optgroup>
-                <optgroup label="Linux">
-                  <option value="/dev/ttyUSB0">/dev/ttyUSB0 (CH340 / CP2102)</option>
-                  <option value="/dev/ttyACM0">/dev/ttyACM0 (Arduino Uno Oficial)</option>
-                </optgroup>
-                <option value="custom">Outra porta...</option>
-              </select>
-            </div>
-
-            <div>
-              <label class="form-label" for="inputManualPort" style="font-size: 0.75rem;">Nome da Porta:</label>
-              <input type="text" id="inputManualPort" class="form-input" value="COM3" placeholder="Ex: COM3" style="font-size: 0.8rem; padding: 0.45rem;" required>
-            </div>
-
-            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem;">
-              <div>
-                <label class="form-label" for="selectBaudRate" style="font-size: 0.75rem;">Baud Rate:</label>
-                <select id="selectBaudRate" class="form-input" style="font-size: 0.8rem; padding: 0.45rem;">
-                  <option value="115200" selected>115200 bps</option>
-                  <option value="9600">9600 bps</option>
-                </select>
-              </div>
-              <div>
-                <label class="form-label" for="selectHardwareFamily" style="font-size: 0.75rem;">Modelo:</label>
-                <select id="selectHardwareFamily" class="form-input" style="font-size: 0.8rem; padding: 0.45rem;">
-                  <option value="esp32" selected>ESP32 DevKit</option>
-                  <option value="arduino">Arduino Uno/Nano</option>
-                </select>
-              </div>
-            </div>
-
-            <div id="manualConnectFeedback" style="font-size: 0.75rem; color: var(--text-dim); min-height: 1rem;"></div>
-
-            <button type="submit" id="btnConnectManual" class="btn-secondary" style="padding: 0.55rem; font-size: 0.85rem; font-weight: 600;">
-              Conectar Porta no Servidor
-            </button>
-          </form>
-        </div>
-      </div>
     </div>
 
     <!-- ===================================================================== -->
-    <!-- ABA 2: CÓDIGOS C++ ZERO-ERRO (ARDUINO & ESP32) -->
+    <!-- ABA 2: FIRMWARE ESP32 WI-FI & CONFIG.H -->
     <!-- ===================================================================== -->
-    <div id="panelCodes" style="display: none;">
-      <!-- Seletor de Código -->
-      <div class="selection-box" style="margin-bottom: 1.5rem;">
-        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem; margin-bottom: 1rem;">
-          <h2 style="font-size: 1.15rem; font-weight: 700; letter-spacing: -0.02em; margin: 0; color: var(--text-main); display: flex; align-items: center; gap: 0.5rem;">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <polyline points="16 18 22 12 16 6"></polyline>
-              <polyline points="8 6 2 12 8 18"></polyline>
-            </svg>
-            Firmwares Oficiais C++ Sem Margem de Erro
+    <div id="panelFirmware" style="display: none;">
+      <section class="selection-box" style="margin-bottom: 1.5rem;">
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem; margin-bottom: 0.75rem;">
+          <h2 style="font-size: 1.1rem; font-weight: 700; margin: 0; color: var(--text-main);">
+            1. Arquivo firmware/config.h (Credenciais & Supabase Anon)
           </h2>
-          <div style="display: flex; gap: 0.5rem;">
-            <button type="button" id="tabCodeArduino" class="mode-tab-btn active">Arduino Uno / Nano</button>
-            <button type="button" id="tabCodeEsp32Serial" class="mode-tab-btn">ESP32 (USB Serial)</button>
-            <button type="button" id="tabCodeEsp32Wifi" class="mode-tab-btn">ESP32 (Wi-Fi HTTP)</button>
-          </div>
+          <button type="button" id="btnCopyConfigH" class="btn-secondary" style="font-size: 0.75rem;">
+            Copiar config.h
+          </button>
         </div>
-
-        <p style="font-size: 0.85rem; color: var(--text-muted); line-height: 1.5; margin-bottom: 1rem;">
-          Estes códigos foram desenvolvidos com leitura atômica de interrupções (<code>noInterrupts() / interrupts()</code>), strings em memória Flash (<code>F()</code> para evitar estouro de SRAM no ATmega328P), rotinas ISR em <code>IRAM_ATTR</code> para o ESP32 e cálculo com delta de tempo exato. Copie e cole diretamente na Arduino IDE sem necessidade de bibliotecas externas complexas.
+        <p style="font-size: 0.825rem; color: var(--text-muted); margin-bottom: 0.75rem;">
+          Crie o arquivo <code>firmware/config.h</code> com base em <code>firmware/config.example.h</code>. A URL e a chave pública <code>anon</code> são preenchidas automaticamente quando configuradas no servidor (nunca utilize <code>service_role</code> no ESP32).
         </p>
+        <pre class="code-snippet-box" id="snippetConfigH"><code>// Carregando configuração pública do Supabase...</code></pre>
+      </section>
 
-        <!-- Código 1: Arduino Uno / Nano -->
-        <div id="codeBoxArduino">
-          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.5rem;">
-            <span style="font-size: 0.85rem; font-weight: 600; color: var(--text-main);">Arduino Uno / Nano / Mega / Pro Mini (Pino Digital 2 / 115200 bps)</span>
-            <button type="button" id="btnCopyPageArduino" class="btn-secondary" style="font-size: 0.75rem; padding: 0.3rem 0.7rem;">
-              Copiar Código Arduino
-            </button>
-          </div>
-          <pre class="code-snippet-box" style="max-height: 380px; overflow-y: auto;" id="snippetPageArduino"><code>/*
-  =============================================================================
-  SGH — SISTEMA DE GERENCIAMENTO HIDRÁULICO
-  FIRMWARE OFICIAL ZERO-ERRO PARA ARDUINO (UNO / NANO / MEGA / PRO MINI)
-  =============================================================================
-  Sensor de Fluxo: YF-S201 (Efeito Hall)
-  Pino de Sinal:   Pino Digital 2 (Interrupção INT0)
-  Baud Rate:       115200 bps
-  
-  MÉTODO DE SEGURANÇA:
-  - Cópia atômica via noInterrupts()/interrupts() (sem perda de pulsos)
-  - Flash Strings F() para ZERO fragmentação da memória SRAM (2KB)
-  - Cálculo temporal deltaSeconds exato (imune a pequenas variações de loop)
-  =============================================================================
-*/
-
-const byte SENSOR_PIN = 2;
-const float CALIBRATION_FACTOR = 7.5; // YF-S201: Freq(Hz) = 7.5 * Q(L/min)
-
-volatile unsigned long pulseCounter = 0;
-float flowRateLmin = 0.0;
-float totalLiters = 0.0;
-unsigned long previousMillis = 0;
-
-void isrPulse() {
-  pulseCounter++;
-}
-
-void setup() {
-  Serial.begin(115200);
-  while (!Serial) { ; }
-
-  pinMode(SENSOR_PIN, INPUT_PULLUP);
-  attachInterrupt(digitalPinToInterrupt(SENSOR_PIN), isrPulse, FALLING);
-  previousMillis = millis();
-
-  Serial.println(F("[SGH] Arduino iniciado com sucesso a 115200 bps."));
-}
-
-void loop() {
-  unsigned long currentMillis = millis();
-
-  if ((currentMillis - previousMillis) >= 1000) {
-    // Leitura atômica protegida
-    noInterrupts();
-    unsigned long pulses = pulseCounter;
-    pulseCounter = 0;
-    interrupts();
-
-    float deltaSeconds = (currentMillis - previousMillis) / 1000.0;
-    previousMillis = currentMillis;
-
-    // Cálculo exato da vazão instantânea e volume acumulado
-    flowRateLmin = (pulses / deltaSeconds) / CALIBRATION_FACTOR;
-    totalLiters += (flowRateLmin / 60.0) * deltaSeconds;
-
-    // Envio direto do payload JSON reconhecido nativamente pelo SGH
-    Serial.print(F("{\"vazao_lmin\":"));
-    Serial.print(flowRateLmin, 2);
-    Serial.print(F(",\"litros_totais\":"));
-    Serial.print(totalLiters, 2);
-    Serial.print(F(",\"status\":\"normal\",\"dispositivo\":\"arduino\"}\r\n"));
-  }
-}</code></pre>
+      <section class="selection-box">
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem; margin-bottom: 0.75rem;">
+          <h2 style="font-size: 1.1rem; font-weight: 700; margin: 0; color: var(--text-main);">
+            2. Sketch Principal — firmware/sgh_esp32.ino (Wi-Fi + Reconexão + Buffer + NTP)
+          </h2>
+          <button type="button" id="btnCopyInoSnippet" class="btn-secondary" style="font-size: 0.75rem;">
+            Copiar Referência
+          </button>
         </div>
-
-        <!-- Código 2: ESP32 USB Serial -->
-        <div id="codeBoxEsp32Serial" style="display: none;">
-          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.5rem;">
-            <span style="font-size: 0.85rem; font-weight: 600; color: var(--text-main);">ESP32 DevKit / NodeMCU-32S (USB Serial / GPIO 4 / 115200 bps)</span>
-            <button type="button" id="btnCopyPageEsp32Serial" class="btn-secondary" style="font-size: 0.75rem; padding: 0.3rem 0.7rem;">
-              Copiar Código ESP32 USB
-            </button>
-          </div>
-          <pre class="code-snippet-box" style="max-height: 380px; overflow-y: auto;" id="snippetPageEsp32Serial"><code>/*
-  =============================================================================
-  SGH — SISTEMA DE GERENCIAMENTO HIDRÁULICO
-  FIRMWARE OFICIAL ZERO-ERRO PARA ESP32 (USB SERIAL)
-  =============================================================================
-  Sensor de Fluxo: YF-S201 (Efeito Hall)
-  Pino de Sinal:   GPIO 4 (Recomendado) ou GPIO 2
-  Baud Rate:       115200 bps
-  
-  MÉTODO DE SEGURANÇA:
-  - ISR alocada em memória rápida IRAM (IRAM_ATTR) sem quedas por cache flash
-  - PortMUX critical section atômica para integridade absoluta dos pulsos
-  - Saída JSON validada para o conector USB e Web Serial do SGH
-  =============================================================================
-*/
-
-#include &lt;Arduino.h&gt;
-
-const int SENSOR_PIN = 4;
-const float CALIBRATION_FACTOR = 7.5;
-
-volatile uint32_t pulseCount = 0;
-portMUX_TYPE synchMux = portMUX_INITIALIZER_UNLOCKED;
-
-float flowRateLmin = 0.0;
-float totalLiters = 0.0;
-unsigned long lastCalcTime = 0;
-
-void IRAM_ATTR isrFlowPulse() {
-  portENTER_CRITICAL_ISR(&synchMux);
-  pulseCount++;
-  portEXIT_CRITICAL_ISR(&synchMux);
-}
-
-void setup() {
-  Serial.begin(115200);
-  delay(150);
-
-  pinMode(SENSOR_PIN, INPUT_PULLUP);
-  attachInterrupt(digitalPinToInterrupt(SENSOR_PIN), isrFlowPulse, FALLING);
-  lastCalcTime = millis();
-
-  Serial.println(F("\n[SGH] ESP32 Serial Inicializado. Conecte ao SGH a 115200 bps."));
-}
-
-void loop() {
-  unsigned long now = millis();
-
-  if ((now - lastCalcTime) >= 1000) {
-    portENTER_CRITICAL(&synchMux);
-    uint32_t pulses = pulseCount;
-    pulseCount = 0;
-    portEXIT_CRITICAL(&synchMux);
-
-    float deltaSec = (now - lastCalcTime) / 1000.0;
-    lastCalcTime = now;
-
-    flowRateLmin = (pulses / deltaSec) / CALIBRATION_FACTOR;
-    totalLiters += (flowRateLmin / 60.0) * deltaSec;
-
-    Serial.printf("{\"vazao_lmin\":%.2f,\"litros_totais\":%.2f,\"status\":\"normal\",\"dispositivo\":\"esp32\"}\r\n", 
-                  flowRateLmin, totalLiters);
-  }
-}</code></pre>
+        <p style="font-size: 0.825rem; color: var(--text-muted); margin-bottom: 0.75rem;">
+          Abra <code>firmware/sgh_esp32.ino</code> na Arduino IDE (com <code>config.h</code> na mesma pasta). O firmware usa <code>WiFi.macAddress()</code> como <code>device_id</code> dinâmico, backoff exponencial não-bloqueante, fila circular de reenvio em RAM e HTTPS POST para <code>/rest/v1/rpc/ingest_telemetria_wifi</code>.
+        </p>
+        <div style="background: var(--bg-subtle); border: 1px solid var(--border-color); border-radius: var(--radius-sm); padding: 0.85rem; font-size: 0.8rem; color: var(--text-secondary);">
+          <div><strong>Endpoint RPC utilizado pelo ESP32:</strong> <code id="rpcEndpointPreview">--</code></div>
+          <div style="margin-top: 0.35rem;"><strong>Endpoint HTTP alternativo (Express):</strong> <code id="expressEndpointPreview">--</code></div>
         </div>
-
-        <!-- Código 3: ESP32 Wi-Fi HTTP -->
-        <div id="codeBoxEsp32Wifi" style="display: none;">
-          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.5rem;">
-            <span style="font-size: 0.85rem; font-weight: 600; color: var(--text-main);">ESP32 Wi-Fi HTTP Direto (Sem Cabo USB / Auto-Reconexão)</span>
-            <button type="button" id="btnCopyPageEsp32Wifi" class="btn-secondary" style="font-size: 0.75rem; padding: 0.3rem 0.7rem;">
-              Copiar Código ESP32 Wi-Fi
-            </button>
-          </div>
-          <pre class="code-snippet-box" style="max-height: 380px; overflow-y: auto;" id="snippetPageEsp32Wifi"><code>/*
-  =============================================================================
-  SGH — SISTEMA DE GERENCIAMENTO HIDRÁULICO
-  FIRMWARE ZERO-ERRO PARA ESP32 (WI-FI HTTP POST DIRETO)
-  =============================================================================
-  Envia dados a cada segundo diretamente para o servidor SGH pela rede Wi-Fi.
-  Totalmente imune a bloqueios de portas COM do Windows!
-  Possui auto-reconexão inteligente se o roteador reiniciar.
-  =============================================================================
-*/
-
-#include &lt;WiFi.h&gt;
-#include &lt;WiFiClientSecure.h&gt;
-#include &lt;HTTPClient.h&gt;
-
-// --- CONFIGURAÇÃO DA REDE WI-FI ---
-const char* WIFI_SSID = "NOME_DO_SEU_WIFI";
-const char* WIFI_PASS = "SENHA_DO_SEU_WIFI";
-
-// URL do Servidor SGH (Ajuste para o IP local ou domínio Railway da sua aplicação)
-const char* SGH_ENDPOINT = "http://localhost:3000/api/telemetria/leitura";
-
-const int SENSOR_PIN = 4;
-const float CALIBRATION_FACTOR = 7.5;
-
-volatile uint32_t pulseCount = 0;
-portMUX_TYPE synchMux = portMUX_INITIALIZER_UNLOCKED;
-
-float flowRateLmin = 0.0;
-float totalLiters = 0.0;
-unsigned long lastCalcTime = 0;
-
-void IRAM_ATTR isrFlowPulse() {
-  portENTER_CRITICAL_ISR(&synchMux);
-  pulseCount++;
-  portEXIT_CRITICAL_ISR(&synchMux);
-}
-
-void connectWifi() {
-  if (WiFi.status() == WL_CONNECTED) return;
-  Serial.print("[SGH] Conectando ao Wi-Fi: ");
-  Serial.println(WIFI_SSID);
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  
-  int attempts = 0;
-  while (WiFi.status() != WL_CONNECTED && attempts < 20) {
-    delay(500);
-    Serial.print(".");
-    attempts++;
-  }
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.println("\n[SGH] Wi-Fi Conectado! IP: " + WiFi.localIP().toString());
-  } else {
-    Serial.println("\n[SGH] Falha ao conectar. Nova tentativa no proximo ciclo.");
-  }
-}
-
-void setup() {
-  Serial.begin(115200);
-  pinMode(SENSOR_PIN, INPUT_PULLUP);
-  attachInterrupt(digitalPinToInterrupt(SENSOR_PIN), isrFlowPulse, FALLING);
-  connectWifi();
-  lastCalcTime = millis();
-}
-
-void loop() {
-  unsigned long now = millis();
-
-  if ((now - lastCalcTime) >= 1000) {
-    portENTER_CRITICAL(&synchMux);
-    uint32_t pulses = pulseCount;
-    pulseCount = 0;
-    portEXIT_CRITICAL(&synchMux);
-
-    float deltaSec = (now - lastCalcTime) / 1000.0;
-    lastCalcTime = now;
-
-    flowRateLmin = (pulses / deltaSec) / CALIBRATION_FACTOR;
-    totalLiters += (flowRateLmin / 60.0) * deltaSec;
-
-    Serial.printf("[LOCAL] Vazao: %.2f L/min | Total: %.2f L\n", flowRateLmin, totalLiters);
-
-    if (WiFi.status() == WL_CONNECTED) {
-      HTTPClient http;
-      WiFiClientSecure secureClient;
-      if (String(SGH_ENDPOINT).startsWith("https://")) {
-        secureClient.setInsecure();
-        http.begin(secureClient, SGH_ENDPOINT);
-      } else {
-        http.begin(SGH_ENDPOINT);
-      }
-      http.addHeader("Content-Type", "application/json");
-
-      char payload[160];
-      snprintf(payload, sizeof(payload),
-               "{\"vazao_lmin\":%.2f,\"litros_totais\":%.2f,\"status\":\"normal\",\"dispositivo\":\"esp32\"}",
-               flowRateLmin, totalLiters);
-
-      int httpCode = http.POST(payload);
-      if (httpCode > 0) {
-        Serial.printf("[HTTP] Sucesso -> Codigo: %d\n", httpCode);
-      } else {
-        Serial.printf("[HTTP] Falha de envio: %s\n", http.errorToString(httpCode).c_str());
-      }
-      http.end();
-    } else {
-      connectWifi();
-    }
-  }
-}</code></pre>
-        </div>
-      </div>
+      </section>
     </div>
 
     <!-- ===================================================================== -->
-    <!-- ABA 3: DÚVIDAS & GUIA DE INSTALAÇÃO DO MICROCONTROLADOR -->
+    <!-- ABA 3: ESQUEMA ELÉTRICO, WI-FI & SUPABASE RLS -->
     <!-- ===================================================================== -->
-    <div id="panelFaq" style="display: none;">
+    <div id="panelGuide" style="display: none;">
       <section class="selection-box" style="margin-bottom: 1.5rem;">
-        <h2 style="font-size: 1.15rem; font-weight: 700; letter-spacing: -0.02em; margin: 0 0 1rem; color: var(--text-main); display: flex; align-items: center; gap: 0.5rem;">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <circle cx="12" cy="12" r="10"></circle>
-            <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path>
-            <line x1="12" y1="17" x2="12.01" y2="17"></line>
-          </svg>
-          Central de Dúvidas & Guia Completo de Instalação do Microcontrolador
+        <h2 style="font-size: 1.1rem; font-weight: 700; margin: 0 0 1rem; color: var(--text-main);">
+          Esquema de Ligação do Sensor YF-S201 ao ESP32
         </h2>
 
-        <!-- Grid de Esquema de Pinos Visual -->
-        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 1rem; margin-bottom: 1.5rem;">
-          <div class="wiring-diagram-box">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.5rem;">
-              <strong style="color: var(--text-main); font-size: 0.9rem;">ESP32 (DevKit v1 / NodeMCU-32S):</strong>
-              <span class="state-badge badge-normal" style="font-size: 0.7rem;">Lógica 3.3V / 5V Tolerante</span>
-            </div>
-            <div class="wiring-pin-row">
-              <span class="pin-tag pin-red">VCC (Fio Vermelho)</span> <span>&rarr; Conectar ao pino <strong>VIN (5V)</strong></span>
-            </div>
-            <div class="wiring-pin-row">
-              <span class="pin-tag pin-black">GND (Fio Preto)</span> <span>&rarr; Conectar a qualquer pino <strong>GND</strong></span>
-            </div>
-            <div class="wiring-pin-row">
-              <span class="pin-tag pin-yellow">SINAL (Fio Amarelo)</span> <span>&rarr; Conectar ao <strong>GPIO 4</strong> (Recomendado) ou GPIO 2</span>
-            </div>
-            <p style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.4rem;">
-              O GPIO 4 não interfere com os pinos de strapping durante o boot do ESP32.
-            </p>
+        <div class="wiring-diagram-box" style="margin-bottom: 1.25rem;">
+          <div class="wiring-pin-row">
+            <span class="pin-tag pin-red">VCC (Fio Vermelho)</span>
+            <span>&rarr; Conectar ao pino <strong>VIN (5V)</strong> do ESP32</span>
           </div>
-
-          <div class="wiring-diagram-box">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.5rem;">
-              <strong style="color: var(--text-main); font-size: 0.9rem;">Arduino (Uno / Nano / Mega / Pro Mini):</strong>
-              <span class="state-badge badge-normal" style="font-size: 0.7rem;">Lógica 5V Nativa</span>
-            </div>
-            <div class="wiring-pin-row">
-              <span class="pin-tag pin-red">VCC (Fio Vermelho)</span> <span>&rarr; Conectar ao pino <strong>5V</strong></span>
-            </div>
-            <div class="wiring-pin-row">
-              <span class="pin-tag pin-black">GND (Fio Preto)</span> <span>&rarr; Conectar a qualquer pino <strong>GND</strong></span>
-            </div>
-            <div class="wiring-pin-row">
-              <span class="pin-tag pin-yellow">SINAL (Fio Amarelo)</span> <span>&rarr; Conectar ao <strong>Pino Digital 2</strong> (INT0)</span>
-            </div>
-            <p style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.4rem;">
-              O Pino 2 possui interrupção por hardware dedicada (INT0) no chip ATmega328P.
-            </p>
+          <div class="wiring-pin-row">
+            <span class="pin-tag pin-black">GND (Fio Preto)</span>
+            <span>&rarr; Conectar ao pino <strong>GND</strong> do ESP32</span>
+          </div>
+          <div class="wiring-pin-row">
+            <span class="pin-tag pin-yellow">SINAL (Fio Amarelo)</span>
+            <span>&rarr; Divisor resistivo (1kΩ + 2kΩ: 5V &rarr; 3.3V) &rarr; <strong>GPIO 4</strong></span>
           </div>
         </div>
 
-        <!-- Dúvidas Frequentes / Accordion -->
         <div style="display: flex; flex-direction: column; gap: 0.85rem;">
-          <!-- FAQ 1 -->
           <div style="background-color: var(--bg-subtle); border: 1px solid var(--border-color); border-radius: var(--radius-sm); padding: 1rem;">
-            <h3 style="font-size: 0.9rem; font-weight: 700; color: var(--text-main); margin: 0 0 0.4rem;">
-              1. Por que o site não conecta quando a janela da Arduino IDE está aberta?
+            <h3 style="font-size: 0.9rem; font-weight: 700; color: var(--text-main); margin: 0 0 0.35rem;">
+              1. Banco de Dados & RLS no Supabase
             </h3>
             <p style="font-size: 0.825rem; color: var(--text-muted); margin: 0; line-height: 1.5;">
-              Tanto o Windows quanto o Linux e o macOS possuem uma regra de exclusividade para periféricos seriais USB: <strong>apenas um aplicativo pode abrir uma porta COM por vez</strong>. Se a janela do Serial Monitor da Arduino IDE estiver aberta exibindo linhas de dados, a porta <code>COM3</code> fica travada e o navegador receberá erro de acesso negado pelo sistema operacional.
-              <br><br>
-              <strong>Como resolver:</strong> Feche a janelinha do Monitor Serial na Arduino IDE antes de clicar no botão "Conectar via Cabo USB" no navegador.
+              Execute o script <code>supabase/schema.sql</code> no SQL Editor do Supabase. Ele cria as tabelas <code>users</code>, <code>configuracoes</code>, <code>dispositivos</code>, <code>leituras</code>, <code>alertas</code> e <code>eventos_sistema</code>, ativa Row Level Security (RLS), habilita a publicação <code>supabase_realtime</code> e cria a função <code>ingest_telemetria_wifi</code>.
             </p>
           </div>
 
-          <!-- FAQ 2 -->
           <div style="background-color: var(--bg-subtle); border: 1px solid var(--border-color); border-radius: var(--radius-sm); padding: 1rem;">
-            <h3 style="font-size: 0.9rem; font-weight: 700; color: var(--text-main); margin: 0 0 0.4rem;">
-              2. Como posicionar o sensor YF-S201 na tubulação de água?
+            <h3 style="font-size: 0.9rem; font-weight: 700; color: var(--text-main); margin: 0 0 0.35rem;">
+              2. Reconexão Automática Wi-Fi & Fila de Reenvio
             </h3>
             <p style="font-size: 0.825rem; color: var(--text-muted); margin: 0; line-height: 1.5;">
-              O sensor de fluxo YF-S201 possui uma <strong>seta em alto-relevo gravada na lateral da carcaça preta</strong>. Essa seta indica a direção obrigatória em que a água deve passar.
-              <br><br>
-              Se você instalar o sensor ao contrário, a água girará a turbina magnética com turbulência inadequada, resultando em <strong>0 pulsos por segundo</strong> ou leituras erráticas. Além disso, mantenha pelo menos 15 cm de tubo reto antes da entrada do sensor para evitar vórtices de curvas.
-            </p>
-          </div>
-
-          <!-- FAQ 3 -->
-          <div style="background-color: var(--bg-subtle); border: 1px solid var(--border-color); border-radius: var(--radius-sm); padding: 1rem;">
-            <h3 style="font-size: 0.9rem; font-weight: 700; color: var(--text-main); margin: 0 0 0.4rem;">
-              3. Preciso colocar resistor de pull-up externo na bancada?
-            </h3>
-            <p style="font-size: 0.825rem; color: var(--text-muted); margin: 0; line-height: 1.5;">
-              <strong>Não para a bancada e conexões curtas!</strong> O sensor YF-S201 possui saída de transistor em coletor aberto (Open Collector). O nosso código ativa diretamente o resistor de elevação interno do microcontrolador com o comando <code>pinMode(SENSOR_PIN, INPUT_PULLUP)</code>.
-              <br><br>
-              Um resistor físico externo (de 4.7kΩ ou 10kΩ entre o pino de Sinal e os 5V/3.3V) só é indispensável caso você passe fios longos (mais de 3 metros) em eletrodutos junto com fiação elétrica, para blindar contra ruídos induzidos.
-            </p>
-          </div>
-
-          <!-- FAQ 4 -->
-          <div style="background-color: var(--bg-subtle); border: 1px solid var(--border-color); border-radius: var(--radius-sm); padding: 1rem;">
-            <h3 style="font-size: 0.9rem; font-weight: 700; color: var(--text-main); margin: 0 0 0.4rem;">
-              4. O computador não reconhece a placa USB ou diz "Dispositivo Desconhecido"?
-            </h3>
-            <p style="font-size: 0.825rem; color: var(--text-muted); margin: 0; line-height: 1.5;">
-              Placas clone ou de baixo custo utilizam circuitos integrados conversores USB-Serial como o <strong>CH340</strong> ou <strong>Silicon Labs CP2102</strong>:
-              <br><br>
-              &bull; <strong>Placas com CH340:</strong> Baixe o driver "WCH CH340/CH341 USB Driver" para Windows.
-              <br>
-              &bull; <strong>Placas com CP2102 / CP2104:</strong> Baixe o driver "Silicon Labs CP210x VCP".
-              <br>
-              &bull; <strong>Atenção ao cabo USB:</strong> Muitos cabos de recarga de celular não possuem as vias de dados internas (D+ e D-). Use um cabo USB com transmissão de dados testada.
-            </p>
-          </div>
-
-          <!-- FAQ 5 -->
-          <div style="background-color: var(--bg-subtle); border: 1px solid var(--border-color); border-radius: var(--radius-sm); padding: 1rem;">
-            <h3 style="font-size: 0.9rem; font-weight: 700; color: var(--text-main); margin: 0 0 0.4rem;">
-              5. Quais parâmetros selecionar na Arduino IDE para gravar o código?
-            </h3>
-            <div style="font-size: 0.825rem; color: var(--text-muted); line-height: 1.6;">
-              &bull; <strong>Arduino Uno:</strong> Menu <em>Ferramentas &rarr; Placa &rarr; Arduino AVR Boards &rarr; Arduino Uno</em>. Porta: selecione a porta COM correspondente.
-              <br>
-              &bull; <strong>ESP32:</strong> Menu <em>Ferramentas &rarr; Placa &rarr; esp32 &rarr; ESP32 Dev Module</em> (ou NodeMCU-32S). Upload Speed: <code>921600</code> ou <code>115200</code>.
-              <br>
-              &bull; <strong>Taxa Baud Serial:</strong> O firmware transmite em <strong>115200 bps</strong>. Mantenha essa velocidade configurada tanto no código quanto no navegador.
-            </div>
-          </div>
-
-          <!-- FAQ 6: Vercel / Nuvem vs USB Local -->
-          <div style="background-color: var(--bg-subtle); border: 1px solid var(--border-color); border-radius: var(--radius-sm); padding: 1rem;">
-            <h3 style="font-size: 0.9rem; font-weight: 700; color: var(--text-main); margin: 0 0 0.4rem;">
-              6. Por que na Vercel a auto-detecção não detecta o cabo USB no meu notebook?
-            </h3>
-            <p style="font-size: 0.825rem; color: var(--text-muted); margin: 0; line-height: 1.5;">
-              Quando o site está hospedado na <strong>Vercel</strong> ou em servidores em nuvem, a auto-detecção do servidor procura portas USB <em>físicas nos servidores remotos da AWS/Vercel</em>, onde não há nenhum cabo conectado.
-              <br><br>
-              Para ler os dados da porta USB do seu notebook na Vercel:
-              <br>
-              &bull; <strong>Opção 1 (Recomendada):</strong> Clique no botão <strong>"Conectar via Cabo USB (Web Serial)"</strong> no topo desta página. O navegador Google Chrome ou Microsoft Edge lê a porta USB do seu notebook e transmite os dados direto para o painel em tempo real!
-              <br>
-              &bull; <strong>Opção 2 (ESP32 Wi-Fi):</strong> Grave o código Wi-Fi oficial no ESP32. Ele enviará os dados diretamente pela rede sem precisar de cabo USB conectado ao computador.
+              O ESP32 utiliza apenas Wi-Fi (2.4 GHz). Caso o roteador reinicie, a contagem de pulsos do sensor continua normalmente por interrupção e até 60 leituras ficam armazenadas na fila circular para reenvio automático ao Supabase assim que o sinal voltar.
             </p>
           </div>
         </div>

@@ -30,13 +30,15 @@ function getDatabase() {
 }
 
 // Assegura que a conexão com o Supabase e o seeding inicial estão prontos antes de processar requisições
-app.use(async (_req: Request, _res: Response, next: NextFunction) => {
+app.use(async (req: Request, res: Response, next: NextFunction) => {
   try {
     await getDatabase();
     next();
   } catch (err: any) {
-    _res.status(500).json({
+    res.status(503).json({
       sucesso: false,
+      status: req.path === '/saude' || req.path === '/api/saude' ? 'indisponivel' : undefined,
+      bancoDados: 'supabase',
       erro: `Erro na base de dados Supabase: ${err.message}`
     });
   }
