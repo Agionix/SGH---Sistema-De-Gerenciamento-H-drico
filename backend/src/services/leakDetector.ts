@@ -38,10 +38,12 @@ export class LeakDetectorService {
       getConfigValue('horario_inativo_fim')
     ]);
 
-    const cfgMaxVazao = Number(rawMaxVazao ?? config.defaultMaxFlowLmin);
-    const cfgLimiteMin = Number(rawLimiteMin ?? config.defaultContinuousFlowLimitMin);
-    const cfgHoraIni = rawHoraIni || '01:00';
-    const cfgHoraFim = rawHoraFim || '05:00';
+    const parsedMaxVazao = Number(rawMaxVazao);
+    const parsedLimiteMin = Number(rawLimiteMin);
+    const cfgMaxVazao = Number.isFinite(parsedMaxVazao) && parsedMaxVazao > 0 ? parsedMaxVazao : config.defaultMaxFlowLmin;
+    const cfgLimiteMin = Number.isFinite(parsedLimiteMin) && parsedLimiteMin > 0 ? parsedLimiteMin : config.defaultContinuousFlowLimitMin;
+    const cfgHoraIni = rawHoraIni && /^\d{2}:\d{2}$/.test(rawHoraIni) ? rawHoraIni : '01:00';
+    const cfgHoraFim = rawHoraFim && /^\d{2}:\d{2}$/.test(rawHoraFim) ? rawHoraFim : '05:00';
 
     // 1. REGRA: Vazão excessiva / Ruptura de tubulação
     if (vazaoLmin > cfgMaxVazao) {

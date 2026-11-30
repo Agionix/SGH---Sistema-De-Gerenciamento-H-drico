@@ -471,14 +471,23 @@
           </button>
         </div>
         <pre class="code-snippet-box" id="codeEsp32Snippet"><code>// Copie para firmware/config.h na Arduino IDE
+#ifndef SGH_CONFIG_H
+#define SGH_CONFIG_H
+
 #define WIFI_SSID "SEU_SSID_WIFI"
 #define WIFI_PASS "SUA_SENHA_WIFI"
 #define SUPABASE_URL "https://SEU_PROJETO.supabase.co"
 #define SUPABASE_ANON_KEY "SUA_SUPABASE_ANON_KEY"
 #define DEVICE_INGEST_TOKEN "TOKEN_GERADO_NA_CENTRAL_WIFI"
 #define DEVICE_NAME "Sensor Principal SGH"
+#define FIRMWARE_VERSION "2.0.0-wifi"
 #define SENSOR_PIN 4
-#define CALIBRATION_FACTOR 7.5f</code></pre>
+#define CALIBRATION_FACTOR 7.5f
+#define MAX_FLOW_ALERT_LMIN 30.0f
+#define SEND_INTERVAL_MS 2000UL
+#define HEARTBEAT_INTERVAL_MS 5000UL
+
+#endif</code></pre>
       </div>
 
       <!-- Painel 2: Ligação & Segurança -->

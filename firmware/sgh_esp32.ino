@@ -31,6 +31,28 @@
   #error "Arquivo config.h nao encontrado! Copie firmware/config.example.h para firmware/config.h e configure suas credenciais."
 #endif
 
+#ifndef DEVICE_NAME
+  #define DEVICE_NAME "Sensor Principal SGH"
+#endif
+#ifndef FIRMWARE_VERSION
+  #define FIRMWARE_VERSION "2.0.0-wifi"
+#endif
+#ifndef SENSOR_PIN
+  #define SENSOR_PIN 4
+#endif
+#ifndef CALIBRATION_FACTOR
+  #define CALIBRATION_FACTOR 7.5f
+#endif
+#ifndef MAX_FLOW_ALERT_LMIN
+  #define MAX_FLOW_ALERT_LMIN 30.0f
+#endif
+#ifndef SEND_INTERVAL_MS
+  #define SEND_INTERVAL_MS 2000UL
+#endif
+#ifndef HEARTBEAT_INTERVAL_MS
+  #define HEARTBEAT_INTERVAL_MS 5000UL
+#endif
+
 // ==============================================================================
 // CONTAGEM DE PULSOS POR INTERRUPÇÃO (IRAM + SPINLOCK)
 // ==============================================================================
@@ -175,12 +197,23 @@ SendOutcome sendSampleToSupabase(const TelemetrySample& sample) {
   char cleanSsid[64];
   char cleanName[80];
   char cleanIp[32];
+  char cleanToken[128];
+  char cleanFirmware[32];
   sanitizeJsonString(WiFi.SSID().c_str(), cleanSsid, sizeof(cleanSsid));
   sanitizeJsonString(DEVICE_NAME, cleanName, sizeof(cleanName));
   sanitizeJsonString(WiFi.localIP().toString().c_str(), cleanIp, sizeof(cleanIp));
+  sanitizeJsonString(DEVICE_INGEST_TOKEN, cleanToken, sizeof(cleanToken));
+  sanitizeJsonString(FIRMWARE_VERSION, cleanFirmware, sizeof(cleanFirmware));
+
+  char baseUrl[192];
+  snprintf(baseUrl, sizeof(baseUrl), "%s", SUPABASE_URL);
+  size_t urlLen = strlen(baseUrl);
+  while (urlLen > 0 && baseUrl[urlLen - 1] == '/') {
+    baseUrl[--urlLen] = '\0';
+  }
 
   char endpoint[256];
-  snprintf(endpoint, sizeof(endpoint), "%s/rest/v1/rpc/ingest_telemetria_wifi", SUPABASE_URL);
+  snprintf(endpoint, sizeof(endpoint), "%s/rest/v1/rpc/ingest_telemetria_wifi", baseUrl);
 
   char tsJsonField[56];
   if (sample.timestampIso[0] != '\0') {
@@ -197,7 +230,7 @@ SendOutcome sendSampleToSupabase(const TelemetrySample& sample) {
     "\"p_vazao_lmin\":%.2f,\"p_litros_totais\":%.2f,\"p_status\":\"%s\","
     "\"p_ssid\":\"%s\",\"p_rssi\":%d,\"p_ip_local\":\"%s\","
     "\"p_firmware\":\"%s\",\"p_timestamp\":%s}",
-    DEVICE_INGEST_TOKEN,
+    cleanToken,
     deviceMacId,
     cleanName,
     sample.flowRateLmin,
@@ -206,7 +239,7 @@ SendOutcome sendSampleToSupabase(const TelemetrySample& sample) {
     cleanSsid,
     WiFi.RSSI(),
     cleanIp,
-    FIRMWARE_VERSION,
+    cleanFirmware,
     tsJsonField
   );
 

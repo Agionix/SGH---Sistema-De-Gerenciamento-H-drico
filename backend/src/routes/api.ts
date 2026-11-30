@@ -976,24 +976,65 @@ apiRouter.put('/configuracoes', async (req: Request, res: Response): Promise<voi
       device_offline_timeout_sec
     } = req.body || {};
 
-    if (tarifa_m3 !== undefined && (Number.isNaN(Number(tarifa_m3)) || Number(tarifa_m3) < 0)) {
+    if (tarifa_m3 !== undefined && (!Number.isFinite(Number(tarifa_m3)) || Number(tarifa_m3) < 0)) {
       res.status(400).json({ sucesso: false, erro: 'Tarifa em R$/m³ deve ser um número não-negativo.' });
       return;
     }
 
-    if (fator_calibracao !== undefined && (Number.isNaN(Number(fator_calibracao)) || Number(fator_calibracao) <= 0)) {
+    if (tipo_cobranca !== undefined && !['m3', 'litro'].includes(String(tipo_cobranca))) {
+      res.status(400).json({ sucesso: false, erro: 'Tipo de cobrança inválido. Utilize "m3" ou "litro".' });
+      return;
+    }
+
+    if (fator_calibracao !== undefined && (!Number.isFinite(Number(fator_calibracao)) || Number(fator_calibracao) <= 0)) {
       res.status(400).json({ sucesso: false, erro: 'Fator de calibração deve ser maior que zero.' });
       return;
     }
 
-    if (vazao_maxima_lmin !== undefined && (Number.isNaN(Number(vazao_maxima_lmin)) || Number(vazao_maxima_lmin) <= 0)) {
+    if (vazao_maxima_lmin !== undefined && (!Number.isFinite(Number(vazao_maxima_lmin)) || Number(vazao_maxima_lmin) <= 0)) {
       res.status(400).json({ sucesso: false, erro: 'Vazão máxima deve ser maior que zero.' });
       return;
     }
 
     if (
+      tempo_fluxo_continuo_min !== undefined &&
+      (!Number.isFinite(Number(tempo_fluxo_continuo_min)) ||
+        Number(tempo_fluxo_continuo_min) < 1 ||
+        Number(tempo_fluxo_continuo_min) > 1440)
+    ) {
+      res.status(400).json({
+        sucesso: false,
+        erro: 'Tempo de fluxo contínuo deve ficar entre 1 e 1440 minutos.'
+      });
+      return;
+    }
+
+    const hhmmRegex = /^([01]\d|2[0-3]):[0-5]\d$/;
+    if (horario_inativo_inicio !== undefined && !hhmmRegex.test(String(horario_inativo_inicio))) {
+      res.status(400).json({ sucesso: false, erro: 'Horário inicial inválido. Utilize o formato HH:MM.' });
+      return;
+    }
+    if (horario_inativo_fim !== undefined && !hhmmRegex.test(String(horario_inativo_fim))) {
+      res.status(400).json({ sucesso: false, erro: 'Horário final inválido. Utilize o formato HH:MM.' });
+      return;
+    }
+
+    if (
+      intervalo_leitura_ms !== undefined &&
+      (!Number.isFinite(Number(intervalo_leitura_ms)) ||
+        Number(intervalo_leitura_ms) < 1000 ||
+        Number(intervalo_leitura_ms) > 300000)
+    ) {
+      res.status(400).json({
+        sucesso: false,
+        erro: 'Intervalo de sincronização deve ficar entre 1000 e 300000 ms.'
+      });
+      return;
+    }
+
+    if (
       device_offline_timeout_sec !== undefined &&
-      (Number.isNaN(Number(device_offline_timeout_sec)) ||
+      (!Number.isFinite(Number(device_offline_timeout_sec)) ||
         Number(device_offline_timeout_sec) < 5 ||
         Number(device_offline_timeout_sec) > 3600)
     ) {
@@ -1009,19 +1050,24 @@ apiRouter.put('/configuracoes', async (req: Request, res: Response): Promise<voi
       updates['tarifa_m3'] = String(Number(tarifa_m3));
       updates['tarifa_litro'] = (Number(tarifa_m3) / 1000).toFixed(5);
     }
-    if (tipo_cobranca !== undefined) updates['tipo_cobranca'] = String(tipo_cobranca).slice(0, 20);
+    if (tipo_cobranca !== undefined) updates['tipo_cobranca'] = String(tipo_cobranca);
     if (fator_calibracao !== undefined) updates['fator_calibracao'] = String(Number(fator_calibracao));
     if (vazao_maxima_lmin !== undefined) updates['vazao_maxima_lmin'] = String(Number(vazao_maxima_lmin));
     if (tempo_fluxo_continuo_min !== undefined) {
-      updates['tempo_fluxo_continuo_min'] = String(Math.max(1, Math.round(Number(tempo_fluxo_continuo_min))));
+      updates['tempo_fluxo_continuo_min'] = String(Math.round(Number(tempo_fluxo_continuo_min)));
     }
-    if (horario_inativo_inicio !== undefined) updates['horario_inativo_inicio'] = String(horario_inativo_inicio).slice(0, 5);
-    if (horario_inativo_fim !== undefined) updates['horario_inativo_fim'] = String(horario_inativo_fim).slice(0, 5);
+    if (horario_inativo_inicio !== undefined) updates['horario_inativo_inicio'] = String(horario_inativo_inicio);
+    if (horario_inativo_fim !== undefined) updates['horario_inativo_fim'] = String(horario_inativo_fim);
     if (intervalo_leitura_ms !== undefined) {
-      updates['intervalo_leitura_ms'] = String(Math.max(1000, Math.round(Number(intervalo_leitura_ms))));
+      updates['intervalo_leitura_ms'] = String(Math.round(Number(intervalo_leitura_ms)));
     }
     if (device_offline_timeout_sec !== undefined) {
       updates['device_offline_timeout_sec'] = String(Math.round(Number(device_offline_timeout_sec)));
+    }
+
+    if (Object.keys(updates).length === 0) {
+      res.status(400).json({ sucesso: false, erro: 'Nenhum parâmetro válido informado para atualização.' });
+      return;
     }
 
     const now = new Date().toISOString();

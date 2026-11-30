@@ -231,21 +231,51 @@ export async function initDatabase(): Promise<SupabaseClient> {
   initDbPromise = (async () => {
     const client = getSupabaseClient();
 
-    const [cfgProbe, devProbe] = await Promise.all([
-      client.from('configuracoes').select('chave').limit(1),
-      client.from('dispositivos').select('id').limit(1)
+    const probes = await Promise.all([
+      {
+        table: 'users',
+        res: await client.from('users').select('id, username, password_hash, salt, role').limit(1)
+      },
+      {
+        table: 'configuracoes',
+        res: await client.from('configuracoes').select('chave, valor, descricao, updated_at').limit(1)
+      },
+      {
+        table: 'dispositivos',
+        res: await client
+          .from('dispositivos')
+          .select('id, device_id, nome, status_conexao, ultimo_total_reportado, ultima_comunicacao_em')
+          .limit(1)
+      },
+      {
+        table: 'leituras',
+        res: await client
+          .from('leituras')
+          .select('id, timestamp, vazao_lmin, litros_incrementais, litros_acumulados, custo_acumulado, origem, dispositivo_id')
+          .limit(1)
+      },
+      {
+        table: 'alertas',
+        res: await client
+          .from('alertas')
+          .select('id, timestamp, tipo, severidade, status, dispositivo_id')
+          .limit(1)
+      },
+      {
+        table: 'eventos_sistema',
+        res: await client
+          .from('eventos_sistema')
+          .select('id, timestamp, tipo, mensagem, dispositivo_id')
+          .limit(1)
+      }
     ]);
 
-    if (cfgProbe.error) {
-      throw new Error(
-        `Falha ao consultar tabela 'configuracoes' no Supabase (${cfgProbe.error.message}). Execute o script supabase/schema.sql no SQL Editor do Supabase.`
-      );
-    }
-
-    if (devProbe.error) {
-      throw new Error(
-        `Falha ao consultar tabela 'dispositivos' no Supabase (${devProbe.error.message}). Execute o script supabase/schema.sql no SQL Editor do Supabase.`
-      );
+    for (const probe of probes) {
+      if (probe.res.error) {
+        throw new Error(
+          `Falha ao consultar tabela '${probe.table}' no Supabase (${probe.res.error.message}). Execute o script supabase/schema.sql completo no SQL Editor do Supabase.`
+        );
+      }
     }
 
     await seedDefaultConfig(client);

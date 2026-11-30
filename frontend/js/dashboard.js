@@ -911,14 +911,23 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Injeta SUPABASE_URL e SUPABASE_ANON_KEY públicos no snippet do modal se disponíveis
     if (codeEsp32Snippet && sess.supabaseConfig?.url) {
       codeEsp32Snippet.textContent = `// Copie para firmware/config.h na Arduino IDE
+#ifndef SGH_CONFIG_H
+#define SGH_CONFIG_H
+
 #define WIFI_SSID "SEU_SSID_WIFI"
 #define WIFI_PASS "SUA_SENHA_WIFI"
 #define SUPABASE_URL "${sess.supabaseConfig.url}"
 #define SUPABASE_ANON_KEY "${sess.supabaseConfig.anonKey || 'SUA_SUPABASE_ANON_KEY'}"
 #define DEVICE_INGEST_TOKEN "TOKEN_GERADO_NA_CENTRAL_WIFI"
 #define DEVICE_NAME "Sensor Principal SGH"
+#define FIRMWARE_VERSION "2.0.0-wifi"
 #define SENSOR_PIN 4
-#define CALIBRATION_FACTOR 7.5f`;
+#define CALIBRATION_FACTOR 7.5f
+#define MAX_FLOW_ALERT_LMIN 30.0f
+#define SEND_INTERVAL_MS 2000UL
+#define HEARTBEAT_INTERVAL_MS 5000UL
+
+#endif`;
     }
 
     // Carrega parâmetros de polling/timeout configurados no Supabase
