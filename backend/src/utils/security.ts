@@ -15,7 +15,6 @@ export interface SessionData {
   userId: number;
   username: string;
   role: string;
-  expiresAt: number;
 }
 
 // Armazenamento em memória de sessões ativas (chave = token)
@@ -79,12 +78,11 @@ export function createSession(user: { id: number; username: string; role: string
 
   const token = `${Buffer.from(sessionString).toString('base64url')}.${signature}`;
 
-  // Sessão contínua: não expira por inatividade nem por limite de tempo
+  // Sessão permanente até logout explícito (sem expiração por inatividade)
   activeSessions.set(token, {
     userId: user.id,
     username: safeUsername,
-    role: safeRole,
-    expiresAt: Number.MAX_SAFE_INTEGER
+    role: safeRole
   });
 
   return token;
@@ -135,8 +133,7 @@ export function validateSession(token: string): SessionData | null {
     const reconstructed: SessionData = {
       userId,
       username,
-      role: role || 'operador',
-      expiresAt: Number.MAX_SAFE_INTEGER
+      role: role || 'operador'
     };
     activeSessions.set(token, reconstructed);
     return reconstructed;

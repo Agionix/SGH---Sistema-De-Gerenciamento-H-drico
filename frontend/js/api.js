@@ -58,7 +58,7 @@ export async function request(endpoint, options = {}) {
 
     if (
       res.status === 401 &&
-      !window.location.pathname.includes('login.html') &&
+      !window.location.pathname.includes('login') &&
       window.location.pathname !== '/'
     ) {
       setAuthToken('');

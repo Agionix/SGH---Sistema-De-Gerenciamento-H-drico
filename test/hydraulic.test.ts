@@ -14,6 +14,7 @@ import {
   verifyPassword,
   createSession,
   validateSession,
+  destroySession,
   checkLoginRateLimit,
   recordFailedLogin,
   resetLoginAttempts
@@ -391,6 +392,13 @@ test('Criação e validação de sessão HMAC preserva role exata do usuário', 
   assert.equal(opSession?.username, 'operador_hidraulico');
   assert.equal(opSession?.role, 'operador');
   assert.equal(opSession?.userId, 2);
+  assert.equal((opSession as any).expiresAt, undefined);
+
+  // Simula nova instância serverless na Vercel sem cache em memória
+  destroySession(opToken);
+  const coldReconstructed = validateSession(opToken);
+  assert.equal(coldReconstructed?.username, 'operador_hidraulico');
+  assert.equal(coldReconstructed?.role, 'operador');
 
   const tamperedToken = adminToken.slice(0, -4) + 'abcd';
   assert.equal(validateSession(tamperedToken), null);

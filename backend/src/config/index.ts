@@ -26,7 +26,25 @@ export interface AppConfig {
 
 const parsedPort = parseInt(process.env.PORT || process.env.DEV_PORT || '3000', 10);
 const explicitSessionSecret = (process.env.SESSION_SECRET || '').trim();
-const runtimeEphemeralSecret = crypto.randomBytes(32).toString('hex');
+const serverSeedKey = (
+  process.env.SUPABASE_SECRET_KEY ||
+  process.env.SUPABASE_SERVICE_ROLE_KEY ||
+  ''
+).trim();
+const serverSeedUrl = (
+  process.env.SUPABASE_URL ||
+  process.env.NEXT_PUBLIC_SUPABASE_URL ||
+  ''
+).trim();
+
+const resolvedSessionSecret = explicitSessionSecret
+  ? explicitSessionSecret
+  : serverSeedKey
+    ? crypto
+        .createHmac('sha256', serverSeedKey)
+        .update(`sgh-session-signing-v1:${serverSeedUrl}`)
+        .digest('hex')
+    : crypto.randomBytes(32).toString('hex');
 
 function parsePositiveFloat(raw: string | undefined, fallback: number): number {
   const num = raw !== undefined ? parseFloat(raw) : NaN;
@@ -41,7 +59,7 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
 export const config: AppConfig = {
   port: Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 3000,
   nodeEnv: (process.env.NODE_ENV || 'development').trim(),
-  sessionSecret: explicitSessionSecret || runtimeEphemeralSecret,
+  sessionSecret: resolvedSessionSecret,
   hasExplicitSessionSecret: explicitSessionSecret.length > 0,
   adminUsername: (process.env.ADMIN_USERNAME || '').trim(),
   adminPasswordDefault: (process.env.ADMIN_PASSWORD || '').trim(),
