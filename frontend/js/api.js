@@ -33,7 +33,7 @@ export async function request(endpoint, options = {}) {
     const data = await res.json().catch(() => ({}));
 
     // Se a sessão expirou ou não for autenticado e tentar acessar o dashboard
-    if (res.status === 401 && !window.location.pathname.includes('login.html')) {
+    if (res.status === 401 && !window.location.pathname.includes('login.html') && window.location.pathname !== '/') {
       sessionStorage.removeItem('sgh_session_token');
       window.location.href = '/login.html';
       return null;
@@ -170,6 +170,21 @@ export const SghApi = {
   createBackup: () =>
     request('/backup', {
       method: 'POST'
+    }),
+
+  // Simulação / Fallback (Apresentação sem Hardware)
+  getSimulationStatus: () => request('/simulacao/status'),
+
+  toggleSimulation: (ativo) =>
+    request('/simulacao/toggle', {
+      method: 'POST',
+      body: JSON.stringify(typeof ativo === 'boolean' ? { ativo } : {})
+    }),
+
+  setSimulationScenario: (cenario) =>
+    request('/simulacao/cenario', {
+      method: 'POST',
+      body: JSON.stringify({ cenario })
     }),
 
   // Diagnóstico

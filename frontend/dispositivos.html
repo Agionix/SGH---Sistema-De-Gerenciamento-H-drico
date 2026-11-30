@@ -287,7 +287,7 @@
 
         <div style="background-color: var(--bg-subtle); border: 1px solid var(--border-color); border-radius: var(--radius-sm); padding: 0.75rem 1rem; font-size: 0.8rem; font-family: var(--font-mono); color: var(--text-main); overflow-x: auto;">
           <code>// Endpoint de telemetria HTTP POST do SGH:
-<span id="dynamicApiUrl" style="color: var(--accent-primary); font-weight: 600;">https://ais-dev-nq2ppqizafkhllgb42fqd7-516525678877.us-west1.run.app</span>/api/telemetria/leitura</code>
+<span id="dynamicApiUrl" style="color: var(--accent-primary); font-weight: 600;">http://localhost:3000</span>/api/telemetria/leitura</code>
         </div>
       </section>
 
@@ -319,8 +319,6 @@
                 Carregando portas do sistema...
               </div>
             </div>
-          </div>
-        </div>
           </div>
         </div>
 
@@ -585,14 +583,15 @@ void loop() {
 */
 
 #include &lt;WiFi.h&gt;
+#include &lt;WiFiClientSecure.h&gt;
 #include &lt;HTTPClient.h&gt;
 
 // --- CONFIGURAÇÃO DA REDE WI-FI ---
 const char* WIFI_SSID = "NOME_DO_SEU_WIFI";
 const char* WIFI_PASS = "SENHA_DO_SEU_WIFI";
 
-// URL do Servidor SGH (Ajuste para o IP ou domínio da sua aplicação)
-const char* SGH_ENDPOINT = "https://ais-dev-nq2ppqizafkhllgb42fqd7-516525678877.us-west1.run.app/api/telemetria/leitura";
+// URL do Servidor SGH (Ajuste para o IP local ou domínio Railway da sua aplicação)
+const char* SGH_ENDPOINT = "http://localhost:3000/api/telemetria/leitura";
 
 const int SENSOR_PIN = 4;
 const float CALIBRATION_FACTOR = 7.5;
@@ -657,7 +656,13 @@ void loop() {
 
     if (WiFi.status() == WL_CONNECTED) {
       HTTPClient http;
-      http.begin(SGH_ENDPOINT);
+      WiFiClientSecure secureClient;
+      if (String(SGH_ENDPOINT).startsWith("https://")) {
+        secureClient.setInsecure();
+        http.begin(secureClient, SGH_ENDPOINT);
+      } else {
+        http.begin(SGH_ENDPOINT);
+      }
       http.addHeader("Content-Type", "application/json");
 
       char payload[160];

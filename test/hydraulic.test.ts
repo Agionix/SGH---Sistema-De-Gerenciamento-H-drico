@@ -23,14 +23,17 @@ import { classificarDispositivoSerial, scanDevPortsFallback, serialService } fro
 import {
   initDatabase,
   setSupabaseClientForTest,
+  isDatabaseFallbackMode,
   findUserByUsername,
   findUserByUsernameInsensitive,
   createUser,
   updateUserPassword,
   getAllConfigs,
+  getLeiturasPaginated,
   deleteAlertsByValue,
   createBackup
 } from '../backend/src/database/db.js';
+import { simulationService } from '../backend/src/services/simulationService.js';
 
 /**
  * Cliente Supabase em memória exclusivo para testes unitários offline
@@ -580,4 +583,40 @@ test('createBackup exporta snapshot do Supabase sem gravar em disco ou /tmp e se
   assert.equal((snapshot.dados.users[0] as any).password_hash, undefined);
   assert.equal((snapshot.dados.users[0] as any).salt, undefined);
   assert.ok(snapshot.dados.configuracoes.length >= 8);
+});
+
+// ==============================================================================
+// 13. TESTES DE MODO FALLBACK OFFLINE E SIMULAÇÃO HIDRÁULICA
+// ==============================================================================
+test('Modo fallback offline ativa em memória quando Supabase está indisponível e mantém sistema operacional', async () => {
+  const prevUrl = process.env.SUPABASE_URL;
+  const prevKey = process.env.SUPABASE_SECRET_KEY;
+  delete process.env.SUPABASE_URL;
+  delete process.env.SUPABASE_SECRET_KEY;
+
+  try {
+    setSupabaseClientForTest(null);
+    const client = await initDatabase();
+    assert.equal(client, null, 'Sem Supabase, initDatabase retorna null em modo fallback');
+    assert.equal(isDatabaseFallbackMode(), true, 'Deve marcar modo fallback ativo');
+
+    const admin = await findUserByUsername('admin');
+    assert.ok(admin, 'Usuário admin deve ser semeado no fallback offline');
+
+    const configs = await getAllConfigs();
+    assert.ok(configs.length >= 8, 'Configurações padrão devem estar disponíveis offline');
+
+    const hist = await getLeiturasPaginated({ page: 1, limit: 10, periodo: 'todos' });
+    assert.ok(hist.itens.length > 0, 'Deve conter leituras fictícias iniciais no modo fallback');
+
+    const sim = simulationService.toggle(true, 'Teste automatizado');
+    assert.equal(sim.ativo, true);
+    const simVaz = simulationService.setScenario('vazamento');
+    assert.equal(simVaz.cenario, 'vazamento');
+    simulationService.stop();
+  } finally {
+    if (prevUrl !== undefined) process.env.SUPABASE_URL = prevUrl;
+    if (prevKey !== undefined) process.env.SUPABASE_SECRET_KEY = prevKey;
+    setSupabaseClientForTest(createMockSupabaseClient());
+  }
 });

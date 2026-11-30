@@ -1,29 +1,38 @@
 import express, { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
+import fs from 'fs';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { config } from './backend/src/config/index.js';
-import { initDatabase } from './backend/src/database/db.js';
+import { initDatabase, isDatabaseFallbackMode, getDatabaseFallbackReason } from './backend/src/database/db.js';
 import { apiRouter } from './backend/src/routes/api.js';
 import { serialService } from './backend/src/services/serialService.js';
+import { simulationService } from './backend/src/services/simulationService.js';
 
 async function bootstrap() {
   const app = express();
 
-  // Permite que o Express identifique HTTPS e cabeçalhos de proxy reverso (Cloud Run / Nginx)
+  // Permite que o Express identifique HTTPS e cabeçalhos de proxy reverso (Railway / Cloud Run / Nginx)
   app.set('trust proxy', 1);
 
-  // Inicializa a conexão com o banco de dados Supabase (PostgreSQL) e seeding idempotente
+  // Inicializa a conexão com o banco de dados Supabase (PostgreSQL) ou ativa fallback offline
   console.log('[SGH] Conectando ao banco de dados Supabase (PostgreSQL)...');
   let dbReady = false;
   try {
     await initDatabase();
     dbReady = true;
-    console.log('[SGH] Banco de dados Supabase (PostgreSQL) pronto.');
+    if (isDatabaseFallbackMode()) {
+      console.warn(`[SGH] Modo Fallback Offline ativado (${getDatabaseFallbackReason()}).`);
+    } else {
+      console.log('[SGH] Banco de dados Supabase (PostgreSQL) pronto.');
+    }
   } catch (err: any) {
     console.warn(`[SGH] Aviso ao inicializar Supabase na partida: ${err.message}`);
   }
+
+  // Ativa simulação automática se estiver em modo fallback offline ou SIMULATION_MODE=true
+  simulationService.maybeStartFallback();
 
   // Middlewares essenciais
   app.use(cors({ origin: true, credentials: true }));
@@ -32,7 +41,7 @@ async function bootstrap() {
   app.use(express.urlencoded({ extended: true }));
   app.use(cookieParser());
 
-  // Garante inicialização do Supabase antes de processar rotas /api
+  // Garante inicialização do banco (ou fallback) antes de processar rotas /api
   app.use('/api', async (_req: Request, res: Response, next: NextFunction) => {
     if (dbReady) {
       next();
@@ -41,11 +50,12 @@ async function bootstrap() {
     try {
       await initDatabase();
       dbReady = true;
+      simulationService.maybeStartFallback();
       next();
     } catch (err: any) {
       res.status(500).json({
         sucesso: false,
-        erro: `Erro na base de dados Supabase: ${err.message}`
+        erro: `Erro na base de dados: ${err.message}`
       });
     }
   });
@@ -53,9 +63,13 @@ async function bootstrap() {
   // Rota de API REST
   app.use('/api', apiRouter);
 
-  // Serve arquivos estáticos das pastas frontend e public diretamente
+  // Serve arquivos estáticos (dist em produção quando compilado, além de frontend e public)
+  const distDir = path.resolve(process.cwd(), 'dist');
   const frontendDir = path.resolve(process.cwd(), 'frontend');
   const publicDir = path.resolve(process.cwd(), 'public');
+  if (process.env.NODE_ENV === 'production' && fs.existsSync(distDir)) {
+    app.use(express.static(distDir));
+  }
   app.use(express.static(frontendDir));
   app.use(express.static(publicDir));
 
@@ -84,16 +98,17 @@ async function bootstrap() {
         console.log(`[SGH] Dispositivo serial conectado automaticamente: ${result.mensagem}`);
       } else {
         console.log(`[SGH] Servidor iniciado. Nenhuma porta USB física no servidor (${result.mensagem}).`);
-        console.log('[SGH] Telemetria pronta para Web Serial (navegador) ou Wi-Fi (POST /api/telemetria/leitura).');
+        console.log('[SGH] Telemetria pronta para Web Serial (navegador), Wi-Fi (POST /api/telemetria/leitura) ou Simulação.');
       }
     }).catch(() => {
-      console.log('[SGH] Pronto para receber telemetria via Web Serial ou Wi-Fi.');
+      console.log('[SGH] Pronto para receber telemetria via Web Serial, Wi-Fi ou Simulação.');
     });
   }
 
   // Encerramento limpo e seguro
   const shutdown = () => {
     console.log('\n[SGH] Encerrando servidor...');
+    simulationService.stop();
     serialService.disconnect();
     process.exit(0);
   };
@@ -101,10 +116,14 @@ async function bootstrap() {
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
 
-  app.listen(config.port, '0.0.0.0', () => {
+  app.listen(config.port, () => {
     console.log('================================================================');
     console.log(' SGH — SISTEMA DE GERENCIAMENTO HIDRÁULICO');
-    console.log(' SUPABASE POSTGRESQL — MONITORAMENTO INDUSTRIAL E RESIDENCIAL');
+    console.log(
+      isDatabaseFallbackMode()
+        ? ' MODO FALLBACK OFFLINE — DADOS EM MEMÓRIA E SIMULAÇÃO ATIVOS'
+        : ' SUPABASE POSTGRESQL — MONITORAMENTO INDUSTRIAL E RESIDENCIAL'
+    );
     console.log(` Servidor em execução: http://localhost:${config.port}`);
     console.log(` Acesso direto ao Login: http://localhost:${config.port}/login.html`);
     console.log(` Acesso ao Dashboard: http://localhost:${config.port}/dashboard.html`);

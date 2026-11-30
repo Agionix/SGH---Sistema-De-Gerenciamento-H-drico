@@ -32,20 +32,22 @@
  *      com referência ao GND garante que o pino inicie em nível baixo na inicialização.
  *      (O LED onboard da maioria das placas DevKit também pisca no GPIO 2).
  * 
- * FÓRMULA DE VAZÃO:
- *   Q (L/min) = (Frequência de pulsos [Hz] * 60) / Fator de Calibração
- *   - YF-S201 padrão: Fator = 7.5 (aproximadamente 450 pulsos por litro)
+ * FÓRMULA DE VAZÃO (YF-S201):
+ *   Frequência (Hz) = Fator de Calibração * Q (L/min)  [YF-S201: 7.5 * Q]
+ *   Q (L/min) = Frequência de pulsos [Hz] / Fator de Calibração
+ *   - YF-S201 padrão: Fator = 7.5 (450 pulsos por litro)
  *   - TF-S201 padrão: Fator = 5.5 a 7.5 (depende da calibragem experimental)
  * 
  * FORMATO SERIAL ENVIADO (1 linha JSON por segundo a 115200 baud):
- *   {"vazao_lmin":3.46,"litros_totais":10.5,"status":"normal"}
+ *   {"vazao_lmin":3.46,"litros_totais":10.50,"status":"normal","dispositivo":"esp32"}
  * ==============================================================================
  */
 
 #include <Arduino.h>
 
 // Definição de Pinos
-const uint8_t SENSOR_PIN = 2; // GPIO 2 com interrupção externa
+// GPIO 4 é recomendado no ESP32 por não interferir com pinos de boot (strapping pins)
+const uint8_t SENSOR_PIN = 4;
 
 // Parâmetros de Calibração (ajustáveis conforme o modelo de sensor)
 // YF-S201: tipicamente 7.5; TF-S201: tipicamente 5.5
@@ -73,11 +75,11 @@ void setup() {
   // Pequena pausa para estabilização do hardware e da interface serial
   delay(100);
 
-  // Configuração do pino do sensor como entrada com resistor pull-down interno
-  pinMode(SENSOR_PIN, INPUT_PULLDOWN);
+  // Configuração do pino do sensor como entrada com pull-up interno (saída Open Collector do YF-S201)
+  pinMode(SENSOR_PIN, INPUT_PULLUP);
 
-  // Anexa interrupção na borda de subida (RISING) dos pulsos do rotor magnético
-  attachInterrupt(digitalPinToInterrupt(SENSOR_PIN), tratarPulsoVazao, RISING);
+  // Anexa interrupção na borda de descida (FALLING) dos pulsos do rotor magnético
+  attachInterrupt(digitalPinToInterrupt(SENSOR_PIN), tratarPulsoVazao, FALLING);
 
   tempoAnteriorMs = millis();
 }
@@ -103,10 +105,10 @@ void loop() {
     float frequenciaHz = (float)pulsosNoIntervalo / deltaSegundos;
 
     // Cálculo da vazão instantânea em Litros por Minuto:
-    // Q (L/min) = (Frequência [Hz] * 60) / Fator de Calibração
+    // Q (L/min) = Frequência [Hz] / Fator de Calibração (YF-S201: 7.5 Hz por L/min)
     float vazaoLmin = 0.0;
     if (frequenciaHz > 0.0) {
-      vazaoLmin = (frequenciaHz * 60.0) / FATOR_CALIBRACAO;
+      vazaoLmin = frequenciaHz / FATOR_CALIBRACAO;
     }
 
     // Filtro contra ruído residual mínimo (ex: flutuação de 1 pulso espúrio)
@@ -123,18 +125,16 @@ void loop() {
     const char* statusStr = "normal";
     if (vazaoLmin > 30.0) {
       statusStr = "alerta_fluxo_alto";
-    } else if (vazaoLmin == 0.0) {
-      statusStr = "normal";
     }
 
     // Envio estrito da linha JSON sem caracteres estranhos ou mensagens extras
-    // Exemplo: {"vazao_lmin":3.46,"litros_totais":10.50,"status":"normal"}
+    // Exemplo: {"vazao_lmin":3.46,"litros_totais":10.50,"status":"normal","dispositivo":"esp32"}
     Serial.print("{\"vazao_lmin\":");
     Serial.print(vazaoLmin, 2);
     Serial.print(",\"litros_totais\":");
     Serial.print(volumeAcumuladoLitros, 2);
     Serial.print(",\"status\":\"");
     Serial.print(statusStr);
-    Serial.println("\"}");
+    Serial.println("\",\"dispositivo\":\"esp32\"}");
   }
 }

@@ -223,9 +223,15 @@ export class SerialCommunicationService {
   private activePortPath: string = config.serialPort;
   private activeBaudRate: number = config.serialBaudrate;
   private currentDevice: DispositivoIdentificado | null = null;
-  private lastDetectedType: 'arduino' | 'esp32' | 'generico' | 'nenhum' = 'nenhum';
+  private lastDetectedType: 'arduino' | 'esp32' | 'generico' | 'simulado' | 'nenhum' = 'nenhum';
   private cachedAvailableDevices: DispositivoIdentificado[] = [];
   private hasWarnedUdevMissing: boolean = false;
+  private consecutiveOpenFailures: number = 0;
+  private onRealTelemetryCallback: (() => void) | null = null;
+
+  public onRealTelemetry(callback: () => void): void {
+    this.onRealTelemetryCallback = callback;
+  }
 
   /**
    * Garante carregamento inicial do total acumulado no Supabase (continuidade após cold start)
@@ -289,7 +295,15 @@ export class SerialCommunicationService {
       };
     }
 
-    const target = devices.find(d => d.recomendado) || devices[0];
+    const target = devices.find(d => d.recomendado);
+    if (!target) {
+      return {
+        sucesso: false,
+        mensagem: `Portas seriais encontradas (${devices.map(d => d.path).join(', ')}), mas nenhum Arduino ou ESP32 reconhecido automaticamente. Use a seleção manual se necessário.`,
+        dispositivo: null
+      };
+    }
+
     const ok = this.connect(target.path, target.baudRecomendado);
 
     return {
@@ -324,6 +338,7 @@ export class SerialCommunicationService {
 
     if (process.platform !== 'win32' && portPath.toUpperCase().startsWith('COM')) {
       this.isConnected = false;
+      this.currentDevice = null;
       this.lastErrorMessage = null;
       console.log(`[SERIAL] Porta ${portPath} é padrão Windows e não se aplica ao servidor Linux (${process.platform}). Aguardando telemetria via Web Serial (navegador) ou Wi-Fi.`);
       return false;
@@ -338,11 +353,13 @@ export class SerialCommunicationService {
         autoOpen: false
       });
 
-      this.parser = this.port.pipe(new ReadlineParser({ delimiter: '\r\n' }));
+      this.parser = this.port.pipe(new ReadlineParser({ delimiter: '\n' }));
 
       this.port.open((err) => {
         if (err) {
           this.isConnected = false;
+          this.currentDevice = null;
+          this.consecutiveOpenFailures += 1;
           const isNotFound = err.message.includes('No such file') || err.message.includes('cannot open');
           if (isNotFound) {
             console.log(`[SERIAL] Porta ${this.activePortPath} não encontrada fisicamente no servidor.`);
@@ -350,11 +367,14 @@ export class SerialCommunicationService {
           } else {
             this.lastErrorMessage = `Falha ao abrir porta ${this.activePortPath}: ${err.message}`;
             console.warn(`[SERIAL] ${this.lastErrorMessage}`);
-            this.scheduleReconnect();
+            if (this.consecutiveOpenFailures < 2) {
+              this.scheduleReconnect();
+            }
           }
           return;
         }
 
+        this.consecutiveOpenFailures = 0;
         this.isConnected = true;
         this.lastErrorMessage = null;
         console.log(`[SERIAL] Conexão USB estabelecida com sucesso na porta ${this.activePortPath}`);
@@ -413,6 +433,10 @@ export class SerialCommunicationService {
 
     await this.loadInitialCumulativeFromDb();
 
+    if (this.onRealTelemetryCallback) {
+      this.onRealTelemetryCallback();
+    }
+
     const now = new Date();
     const nowIso = now.toISOString();
     this.lastReadingTime = nowIso;
@@ -428,6 +452,8 @@ export class SerialCommunicationService {
       this.lastDetectedType = payload.dispositivo;
     } else if (this.currentDevice && this.currentDevice.tipo !== 'generico') {
       this.lastDetectedType = this.currentDevice.tipo;
+    } else if (this.lastDetectedType === 'simulado' || this.lastDetectedType === 'nenhum') {
+      this.lastDetectedType = 'esp32';
     }
 
     const accumulation = processEsp32Total(
@@ -449,18 +475,19 @@ export class SerialCommunicationService {
       });
     }
 
-    // Calcula custos financeiros com tarifa configurada no Supabase
+    // Calcula custos financeiros com tarifa configurada no banco
     const tariffStr = await getConfigValue('tarifa_m3');
-    const tariffM3 = Number(tariffStr || 4.50);
+    const tariffM3 = tariffStr !== null ? Number(tariffStr) : config.defaultTariffM3;
+    const safeTariffM3 = Number.isFinite(tariffM3) ? tariffM3 : config.defaultTariffM3;
     const m3Incremental = litersToCubicMeters(accumulation.incrementalLiters);
-    const custoIncremental = calculateCost(m3Incremental, tariffM3);
+    const custoIncremental = calculateCost(m3Incremental, safeTariffM3);
     const m3Total = litersToCubicMeters(this.systemCumulativeLiters);
-    const custoAcumulado = calculateCost(m3Total, tariffM3);
+    const custoAcumulado = calculateCost(m3Total, safeTariffM3);
 
     // Avalia anomalias e possíveis vazamentos
     await leakDetector.evaluateReading(payload.vazao_lmin, nowIso);
 
-    // Grava leitura no Supabase marcando a origem (arduino, esp32 ou real)
+    // Grava leitura no banco marcando a origem (arduino, esp32 ou real)
     const origemGravacao = this.lastDetectedType === 'arduino' ? 'arduino' : (this.lastDetectedType === 'esp32' ? 'esp32' : 'real');
     await insertLeitura({
       timestamp: nowIso,
@@ -474,6 +501,44 @@ export class SerialCommunicationService {
     });
 
     return true;
+  }
+
+  /**
+   * Registra uma leitura gerada pelo simulador/fallback quando não há hardware conectado
+   */
+  public async recordSimulatedReading(
+    vazaoLmin: number,
+    intervalSeconds: number,
+    status: string = 'normal'
+  ): Promise<void> {
+    await this.loadInitialCumulativeFromDb();
+
+    const nowIso = new Date().toISOString();
+    const safeFlow = Math.max(0, Number(vazaoLmin.toFixed(2)));
+    const incrementalLiters = Number(((safeFlow / 60) * intervalSeconds).toFixed(4));
+    this.systemCumulativeLiters = Number((this.systemCumulativeLiters + incrementalLiters).toFixed(3));
+    this.lastReadingTime = nowIso;
+    this.lastFlowLmin = safeFlow;
+    this.lastDetectedType = 'simulado';
+
+    const tariffStr = await getConfigValue('tarifa_m3');
+    const tariffM3 = tariffStr !== null ? Number(tariffStr) : config.defaultTariffM3;
+    const safeTariffM3 = Number.isFinite(tariffM3) ? tariffM3 : config.defaultTariffM3;
+    const custoIncremental = calculateCost(litersToCubicMeters(incrementalLiters), safeTariffM3);
+    const custoAcumulado = calculateCost(litersToCubicMeters(this.systemCumulativeLiters), safeTariffM3);
+
+    await leakDetector.evaluateReading(safeFlow, nowIso);
+
+    await insertLeitura({
+      timestamp: nowIso,
+      vazao_lmin: safeFlow,
+      litros_incrementais: incrementalLiters,
+      litros_acumulados: this.systemCumulativeLiters,
+      custo_incremental: custoIncremental,
+      custo_acumulado: custoAcumulado,
+      status,
+      origem: 'simulado'
+    });
   }
 
   /**

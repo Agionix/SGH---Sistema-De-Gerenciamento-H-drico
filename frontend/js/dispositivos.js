@@ -25,14 +25,14 @@ document.addEventListener('DOMContentLoaded', () => {
   const errorBannerDesc = document.getElementById('errorBannerDesc');
   const dynamicApiUrl = document.getElementById('dynamicApiUrl');
 
-  // Preenche a URL da API dinamicamente para o código do ESP32 com a URL atual (seja Vercel ou local)
+  // Preenche a URL da API dinamicamente para o código do ESP32 com a URL atual (Railway ou local)
   if (dynamicApiUrl) {
     dynamicApiUrl.textContent = window.location.origin;
   }
   const snippetPageEsp32Wifi = document.getElementById('snippetPageEsp32Wifi');
   if (snippetPageEsp32Wifi) {
     snippetPageEsp32Wifi.innerHTML = snippetPageEsp32Wifi.innerHTML.replace(
-      /https:\/\/ais-dev-[^"'\s]+/g,
+      /https?:\/\/(?:localhost:3000|ais-dev-[^"'\s]+)\/api\/telemetria\/leitura/g,
       `${window.location.origin}/api/telemetria/leitura`
     );
   }
@@ -185,7 +185,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     if (livePulseText) {
       livePulseText.textContent = (data.vazao_lmin || 0) > 0 ? 'Fluxo ativo detectado no sensor' : 'Sem fluxo de água no momento';
-      livePulseText.style.color = (data.vazao_lmin || 0) > 0 ? 'var(--cyan-primary)' : 'var(--text-dim)';
+      livePulseText.style.color = (data.vazao_lmin || 0) > 0 ? 'var(--brand-blue)' : 'var(--text-dim)';
     }
     if (liveTotalVal) {
       liveTotalVal.innerHTML = `${(data.litros_totais || 0).toFixed(2)} <span style="font-size: 0.85rem; color: var(--text-muted);">L</span>`;
@@ -402,7 +402,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (livePulseText) {
           if (isConnected) {
             livePulseText.textContent = d.lastFlowLmin > 0 ? 'Fluxo ativo detectado no sensor' : 'Sem fluxo de água no momento';
-            livePulseText.style.color = d.lastFlowLmin > 0 ? 'var(--cyan-primary)' : 'var(--text-dim)';
+            livePulseText.style.color = d.lastFlowLmin > 0 ? 'var(--brand-blue)' : 'var(--text-dim)';
           } else {
             livePulseText.textContent = 'Sem fluxo detectado';
             livePulseText.style.color = 'var(--text-dim)';

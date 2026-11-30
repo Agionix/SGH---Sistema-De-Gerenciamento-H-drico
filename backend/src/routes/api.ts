@@ -17,7 +17,9 @@ import {
   resolveAllActiveAlerts,
   deleteAllAlerts,
   insertSystemEvent,
-  createBackup
+  createBackup,
+  isDatabaseFallbackMode,
+  getDatabaseFallbackReason
 } from '../database/db.js';
 import {
   generateSalt,
@@ -33,6 +35,7 @@ import {
 import { config } from '../config/index.js';
 import { requireAuth } from '../middleware/auth.js';
 import { serialService } from '../services/serialService.js';
+import { simulationService, SimulationScenario } from '../services/simulationService.js';
 import { leakDetector } from '../services/leakDetector.js';
 import { litersToCubicMeters, calculateCost } from '../utils/hydraulic.js';
 
@@ -48,15 +51,22 @@ export const apiRouter = Router();
 apiRouter.get('/saude', async (_req: Request, res: Response) => {
   try {
     const serialStatus = await serialService.getStatus();
+    const simStatus = simulationService.getStatus();
+    const isFallback = isDatabaseFallbackMode();
+
     res.json({
       sucesso: true,
       sistema: 'SGH — Sistema de Gerenciamento Hidráulico',
       status: 'operacional',
-      bancoDados: 'supabase',
+      bancoDados: isFallback ? 'fallback-memoria' : 'supabase',
+      modoFallback: isFallback,
+      motivoFallback: getDatabaseFallbackReason(),
+      simulacaoAtiva: simStatus.ativo,
+      cenarioSimulacao: simStatus.cenario,
       timestamp: new Date().toISOString(),
       uptimeSegundos: Math.floor(process.uptime()),
       memoriaMb: Math.round(process.memoryUsage().heapUsed / 1024 / 1024),
-      serialConectado: serialStatus.connected
+      serialConectado: serialStatus.connected || simStatus.ativo
     });
   } catch (err: any) {
     res.status(500).json({
@@ -536,12 +546,20 @@ apiRouter.post('/serial/conectar', async (req: Request, res: Response): Promise<
     return;
   }
 
-  const isCloudHost = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.LAMBDA_TASK_ROOT);
+  const isCloudHost = Boolean(
+    process.env.RAILWAY_ENVIRONMENT ||
+    process.env.RAILWAY_PROJECT_ID ||
+    process.env.RAILWAY_PUBLIC_DOMAIN ||
+    process.env.VERCEL ||
+    process.env.AWS_LAMBDA_FUNCTION_NAME ||
+    process.env.LAMBDA_TASK_ROOT
+  );
   if (isCloudHost) {
+    const hostLabel = process.env.RAILWAY_ENVIRONMENT || process.env.RAILWAY_PROJECT_ID ? 'Railway' : 'nuvem';
     res.json({
       sucesso: false,
       modoNuvem: true,
-      mensagem: `O servidor SGH está hospedado na nuvem (Vercel). A porta ${porta} está no seu computador local, não no servidor! Para ler o dispositivo via cabo USB neste site, clique em "Conectar USB (Web Serial)" no topo da tela, ou envie dados via Wi-Fi pelo ESP32.`
+      mensagem: `O servidor SGH está hospedado na nuvem (${hostLabel}). A porta ${porta} está no seu computador local, não no servidor! Para ler o dispositivo via cabo USB neste site, clique em "Conectar USB (Web Serial)" no topo da tela, envie dados via Wi-Fi pelo ESP32, ou ative o Modo Simulação.`
     });
     return;
   }
@@ -632,11 +650,19 @@ apiRouter.post('/telemetria/leitura', async (req: Request, res: Response): Promi
     }
 
     const ok = await serialService.handleIncomingLine(rawString);
+    if (!ok) {
+      res.status(400).json({
+        sucesso: false,
+        erro: 'Formato de telemetria inválido ou não reconhecido. Envie JSON { vazao_lmin, litros_totais }.'
+      });
+      return;
+    }
+
     const statusInfo = await serialService.getStatus();
 
     res.json({
-      sucesso: ok,
-      mensagem: ok ? 'Telemetria gravada com sucesso.' : 'Formato de telemetria processado.',
+      sucesso: true,
+      mensagem: 'Telemetria gravada com sucesso.',
       dados: {
         vazao_lmin: statusInfo.lastFlowLmin,
         litros_totais: statusInfo.lastTotalLiters,
@@ -670,13 +696,21 @@ apiRouter.get('/status', async (req: Request, res: Response) => {
       getTodayLitersSum(new Date().toISOString().slice(0, 10))
     ]);
 
-    const tariffM3 = Number(tariffVal || 4.50);
+    if (isDatabaseFallbackMode() && !serialStatus.connected) {
+      simulationService.maybeStartFallback();
+    }
+    const simStatus = simulationService.getStatus();
+    const isSimulated = simStatus.ativo && !serialStatus.connected;
+    const effectiveConnected = serialStatus.connected || isSimulated;
+
+    const parsedTariff = tariffVal !== null ? Number(tariffVal) : config.defaultTariffM3;
+    const tariffM3 = Number.isFinite(parsedTariff) ? parsedTariff : config.defaultTariffM3;
     const currentFlow = serialStatus.lastFlowLmin;
     const totalLiters = serialStatus.lastTotalLiters;
     const totalCost = serialStatus.totalCostEstimated;
     const lastReadingTime = serialStatus.lastReadingTime;
-    const connectionState = serialStatus.connected ? 'conectado' : 'desconectado';
-    const sensorHealth = leakDetector.checkSensorHealth(serialStatus.connected);
+    const connectionState = effectiveConnected ? 'conectado' : 'desconectado';
+    const sensorHealth = isSimulated ? 'normal' : leakDetector.checkSensorHealth(serialStatus.connected);
 
     const todayM3 = litersToCubicMeters(todayLiters);
     const todayCost = calculateCost(todayM3, tariffM3);
@@ -690,8 +724,12 @@ apiRouter.get('/status', async (req: Request, res: Response) => {
       statusBadge = 'Fluxo Elevado';
     }
 
-    const dispositivoNome = serialStatus.dispositivoAtual?.nomeAmigavel || (serialStatus.tipoDetectado === 'arduino' ? 'Arduino Uno / Nano' : (serialStatus.tipoDetectado === 'esp32' ? 'ESP32 DevKit' : (serialStatus.connected ? `Dispositivo USB (${serialStatus.portPath})` : 'Microcontrolador Desconectado')));
-    const dispositivoTipo = serialStatus.tipoDetectado !== 'nenhum' ? serialStatus.tipoDetectado : (serialStatus.dispositivoAtual?.tipo || 'generico');
+    const dispositivoNome = isSimulated
+      ? 'Simulador Hidráulico (Fallback / Demo)'
+      : (serialStatus.dispositivoAtual?.nomeAmigavel || (serialStatus.tipoDetectado === 'arduino' ? 'Arduino Uno / Nano' : (serialStatus.tipoDetectado === 'esp32' ? 'ESP32 DevKit' : (serialStatus.connected ? `Dispositivo USB (${serialStatus.portPath})` : 'Microcontrolador Desconectado'))));
+    const dispositivoTipo = isSimulated
+      ? 'simulado'
+      : (serialStatus.tipoDetectado !== 'nenhum' ? serialStatus.tipoDetectado : (serialStatus.dispositivoAtual?.tipo || 'generico'));
     const dispositivoIcone = serialStatus.dispositivoAtual?.icone || (serialStatus.tipoDetectado === 'arduino' ? 'arduino' : (serialStatus.tipoDetectado === 'esp32' ? 'esp32' : 'usb'));
 
     res.json({
@@ -706,7 +744,7 @@ apiRouter.get('/status', async (req: Request, res: Response) => {
         custo_hoje_reais: todayCost,
         tarifa_aplicada_m3: tariffM3,
         conexao_serial: connectionState,
-        porta_ativa: serialStatus.portPath,
+        porta_ativa: isSimulated ? 'SIMULADOR' : serialStatus.portPath,
         ultima_leitura: lastReadingTime,
         sensor_saude: sensorHealth,
         status_badge: statusBadge,
@@ -715,9 +753,12 @@ apiRouter.get('/status', async (req: Request, res: Response) => {
         dispositivo_nome: dispositivoNome,
         dispositivo_tipo: dispositivoTipo,
         dispositivo_icone: dispositivoIcone,
-        dispositivo_conectado: serialStatus.connected,
+        dispositivo_conectado: effectiveConnected,
         taxa_transmissao: serialStatus.baudRate,
-        dispositivos_detectados_count: serialStatus.dispositivosDisponiveis?.length || 0
+        dispositivos_detectados_count: serialStatus.dispositivosDisponiveis?.length || 0,
+        simulacao_ativa: simStatus.ativo,
+        simulacao_cenario: simStatus.cenario,
+        modo_fallback_db: isDatabaseFallbackMode()
       }
     });
   } catch (err: any) {
@@ -959,7 +1000,9 @@ apiRouter.post('/backup', async (_req: Request, res: Response) => {
     const snapshot = await createBackup();
     res.json({
       sucesso: true,
-      mensagem: 'Backup dos dados no Supabase gerado com sucesso.',
+      mensagem: isDatabaseFallbackMode()
+        ? 'Backup dos dados em modo offline gerado com sucesso.'
+        : 'Backup dos dados no Supabase gerado com sucesso.',
       caminho: snapshot.nomeArquivo,
       snapshot
     });
@@ -969,4 +1012,44 @@ apiRouter.post('/backup', async (_req: Request, res: Response) => {
       erro: `Erro ao gerar backup: ${err.message}`
     });
   }
+});
+
+// ==============================================================================
+// ENDPOINTS DE SIMULAÇÃO / FALLBACK (APRESENTAÇÃO E TESTES SEM HARDWARE)
+// ==============================================================================
+
+apiRouter.get('/simulacao/status', (_req: Request, res: Response) => {
+  res.json({
+    sucesso: true,
+    dados: simulationService.getStatus()
+  });
+});
+
+apiRouter.post('/simulacao/toggle', (req: Request, res: Response) => {
+  const { ativo } = req.body || {};
+  const forceState = typeof ativo === 'boolean' ? ativo : undefined;
+  const status = simulationService.toggle(forceState);
+  res.json({
+    sucesso: true,
+    mensagem: status.ativo ? 'Modo simulação ativado.' : 'Modo simulação desativado.',
+    dados: status
+  });
+});
+
+apiRouter.post('/simulacao/cenario', (req: Request, res: Response): void => {
+  const { cenario } = req.body || {};
+  const allowed: SimulationScenario[] = ['normal', 'pico', 'vazamento', 'repouso'];
+  if (!cenario || !allowed.includes(cenario)) {
+    res.status(400).json({
+      sucesso: false,
+      erro: `Cenário inválido. Utilize: ${allowed.join(', ')}.`
+    });
+    return;
+  }
+  const status = simulationService.setScenario(cenario);
+  res.json({
+    sucesso: true,
+    mensagem: `Cenário de simulação alterado para "${cenario}".`,
+    dados: status
+  });
 });

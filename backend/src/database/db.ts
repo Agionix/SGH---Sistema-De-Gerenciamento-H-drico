@@ -1,10 +1,11 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { config } from '../config/index.js';
 import { generateSalt, hashPassword } from '../utils/security.js';
+import { calculateCost, litersToCubicMeters } from '../utils/hydraulic.js';
 
 /**
  * ==============================================================================
- * SGH — Camada de Banco de Dados Supabase (PostgreSQL)
+ * SGH — Camada de Banco de Dados Supabase (PostgreSQL) com Fallback Offline
  * Esquema exato das 5 tabelas alinhado ao projeto original:
  *
  * 1. users (id, username, password_hash, salt, role, created_at, last_login)
@@ -138,8 +139,183 @@ export interface BackupSnapshot {
 }
 
 let supabaseInstance: SupabaseClient | null = null;
-let initDbPromise: Promise<SupabaseClient> | null = null;
+let hasInjectedTestClient = false;
+let initDbPromise: Promise<SupabaseClient | null> | null = null;
 let isDbInitialized = false;
+let fallbackMode = false;
+let fallbackReason: string | null = null;
+
+interface FallbackStore {
+  users: UserRow[];
+  configuracoes: ConfiguracaoRow[];
+  leituras: LeituraRow[];
+  alertas: AlertaRow[];
+  eventos_sistema: EventoSistemaRow[];
+  autoIds: {
+    users: number;
+    leituras: number;
+    alertas: number;
+    eventos_sistema: number;
+  };
+}
+
+function createEmptyFallbackStore(): FallbackStore {
+  return {
+    users: [],
+    configuracoes: [],
+    leituras: [],
+    alertas: [],
+    eventos_sistema: [],
+    autoIds: {
+      users: 1,
+      leituras: 1,
+      alertas: 1,
+      eventos_sistema: 1
+    }
+  };
+}
+
+let fallbackStore: FallbackStore = createEmptyFallbackStore();
+
+function buildDefaultConfigRows(now: string): ConfiguracaoRow[] {
+  return [
+    { chave: 'tarifa_m3', valor: config.defaultTariffM3.toString(), descricao: 'Tarifa de água em R$/m³', updated_at: now },
+    { chave: 'tipo_cobranca', valor: 'm3', descricao: 'Método de cobrança: m3 (R$/m³) ou litro (R$/L)', updated_at: now },
+    { chave: 'tarifa_litro', valor: (config.defaultTariffM3 / 1000).toFixed(5), descricao: 'Custo equivalente por litro em R$', updated_at: now },
+    { chave: 'fator_calibracao', valor: config.defaultCalibrationFactor.toString(), descricao: 'Fator de calibração do sensor (ex: 7.5)', updated_at: now },
+    { chave: 'vazao_maxima_lmin', valor: config.defaultMaxFlowLmin.toString(), descricao: 'Vazão máxima esperada antes de alerta de ruptura', updated_at: now },
+    { chave: 'tempo_fluxo_continuo_min', valor: config.defaultContinuousFlowLimitMin.toString(), descricao: 'Tempo contínuo limite em minutos para alerta de vazamento', updated_at: now },
+    { chave: 'horario_inativo_inicio', valor: '01:00', descricao: 'Início do período noturno de baixo consumo', updated_at: now },
+    { chave: 'horario_inativo_fim', valor: '05:00', descricao: 'Fim do período noturno de baixo consumo', updated_at: now },
+    { chave: 'intervalo_leitura_ms', valor: config.defaultPollingIntervalMs.toString(), descricao: 'Frequência recomendada de polling do frontend', updated_at: now },
+    { chave: 'porta_serial', valor: config.serialPort, descricao: 'Porta serial configurada', updated_at: now },
+    { chave: 'taxa_transmissao', valor: config.serialBaudrate.toString(), descricao: 'Taxa em bps da porta serial', updated_at: now }
+  ];
+}
+
+function seedFallbackStore(reason: string): void {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  if (fallbackStore.configuracoes.length === 0) {
+    fallbackStore.configuracoes = buildDefaultConfigRows(nowIso);
+  }
+
+  if (!fallbackStore.users.some((u) => u.username === config.adminUsername)) {
+    const salt = generateSalt();
+    const passwordHash = hashPassword(config.adminPasswordDefault, salt);
+    fallbackStore.users.push({
+      id: fallbackStore.autoIds.users++,
+      username: config.adminUsername,
+      password_hash: passwordHash,
+      salt,
+      role: 'admin',
+      created_at: nowIso,
+      last_login: null
+    });
+  }
+
+  if (fallbackStore.leituras.length === 0) {
+    const sampleFlows = [2.4, 3.8, 4.5, 6.2, 5.1, 3.2, 0.0, 4.8, 7.4, 5.6, 4.1, 3.5];
+    let cumulativeLiters = 118.4;
+    const tariffM3 = config.defaultTariffM3;
+
+    sampleFlows.forEach((flow, idx) => {
+      const ts = new Date(nowMs - (sampleFlows.length - idx) * 60_000).toISOString();
+      const incremental = Number(((flow / 60) * 60).toFixed(3));
+      cumulativeLiters = Number((cumulativeLiters + incremental).toFixed(3));
+      const costInc = calculateCost(litersToCubicMeters(incremental), tariffM3);
+      const costTotal = calculateCost(litersToCubicMeters(cumulativeLiters), tariffM3);
+
+      fallbackStore.leituras.push({
+        id: fallbackStore.autoIds.leituras++,
+        timestamp: ts,
+        vazao_lmin: flow,
+        litros_incrementais: incremental,
+        litros_acumulados: cumulativeLiters,
+        custo_incremental: costInc,
+        custo_acumulado: costTotal,
+        status: 'normal',
+        origem: 'simulado'
+      });
+    });
+  }
+
+  if (fallbackStore.alertas.length === 0) {
+    const pastIso = new Date(nowMs - 45 * 60_000).toISOString();
+    const resolvedIso = new Date(nowMs - 30 * 60_000).toISOString();
+    fallbackStore.alertas.push({
+      id: fallbackStore.autoIds.alertas++,
+      timestamp: pastIso,
+      tipo: 'CONSUMO_NOTURNO_ATIPICO',
+      severidade: 'media',
+      descricao: 'Registro de demonstração: fluxo atípico detectado e encerrado automaticamente.',
+      status: 'resolvido',
+      valor_detectado: 2.1,
+      resolvido_em: resolvedIso
+    });
+  }
+
+  fallbackStore.eventos_sistema.push({
+    id: fallbackStore.autoIds.eventos_sistema++,
+    timestamp: nowIso,
+    tipo: 'SISTEMA',
+    mensagem: 'MODO_FALLBACK_ATIVADO',
+    detalhe: reason
+  });
+}
+
+export function activateFallbackMode(reason: string): void {
+  const firstActivation = !fallbackMode;
+  fallbackMode = true;
+  fallbackReason = reason;
+  isDbInitialized = true;
+  seedFallbackStore(reason);
+  if (firstActivation) {
+    console.warn(`[SGH-FALLBACK] Banco Supabase indisponível (${reason}). Modo offline em memória ativado com dados fictícios.`);
+  }
+}
+
+export function isDatabaseFallbackMode(): boolean {
+  return fallbackMode;
+}
+
+export function getDatabaseFallbackReason(): string | null {
+  return fallbackReason;
+}
+
+function isNetworkOrUnavailableError(err: unknown): boolean {
+  const msg = String((err as any)?.message || err || '').toLowerCase();
+  return (
+    msg.includes('fetch failed') ||
+    msg.includes('enotfound') ||
+    msg.includes('econnrefused') ||
+    msg.includes('etimedout') ||
+    msg.includes('econnreset') ||
+    msg.includes('network') ||
+    msg.includes('não configurada') ||
+    msg.includes('invalid url') ||
+    msg.includes('supabase')
+  );
+}
+
+async function withDbFallback<T>(
+  supabaseFn: () => Promise<T>,
+  fallbackFn: () => T | Promise<T>
+): Promise<T> {
+  if (fallbackMode) {
+    return await fallbackFn();
+  }
+  try {
+    return await supabaseFn();
+  } catch (err) {
+    if (!hasInjectedTestClient && isNetworkOrUnavailableError(err)) {
+      activateFallbackMode((err as Error).message);
+      return await fallbackFn();
+    }
+    throw err;
+  }
+}
 
 function escapeIlike(value: string): string {
   return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
@@ -150,8 +326,12 @@ function escapeIlike(value: string): string {
  */
 export function setSupabaseClientForTest(client: SupabaseClient | null): void {
   supabaseInstance = client;
+  hasInjectedTestClient = client !== null;
   initDbPromise = null;
   isDbInitialized = false;
+  fallbackMode = false;
+  fallbackReason = null;
+  fallbackStore = createEmptyFallbackStore();
 }
 
 /**
@@ -178,9 +358,11 @@ export function getSupabaseClient(): SupabaseClient {
   if (!supabaseSecretKey) missing.push('SUPABASE_SECRET_KEY');
 
   if (missing.length > 0) {
-    const ambiente = process.env.VERCEL
-      ? `Vercel (${process.env.VERCEL_ENV || 'production'})`
-      : 'servidor atual';
+    const ambiente = process.env.RAILWAY_ENVIRONMENT
+      ? `Railway (${process.env.RAILWAY_ENVIRONMENT})`
+      : process.env.VERCEL
+        ? `Vercel (${process.env.VERCEL_ENV || 'production'})`
+        : 'servidor atual';
     throw new Error(
       `Variável(is) não configurada(s) no ${ambiente}: ${missing.join(' e ')}.`
     );
@@ -203,32 +385,45 @@ function throwIfSupabaseError(context: string, error: { message?: string; code?:
 }
 
 /**
- * Inicializa a conexão com o Supabase, valida as tabelas e executa seeding idempotente
+ * Inicializa a conexão com o Supabase, valida as tabelas e executa seeding idempotente.
+ * Caso o Supabase ou a internet estejam indisponíveis, ativa o modo fallback em memória.
  */
-export async function initDatabase(): Promise<SupabaseClient> {
-  if (isDbInitialized && supabaseInstance) return supabaseInstance;
+export async function initDatabase(): Promise<SupabaseClient | null> {
+  if (isDbInitialized) {
+    return fallbackMode ? null : supabaseInstance;
+  }
   if (initDbPromise) return initDbPromise;
 
   initDbPromise = (async () => {
-    const client = getSupabaseClient();
+    try {
+      const client = getSupabaseClient();
 
-    // Verifica acessibilidade da tabela principal
-    const { error: probeError } = await client
-      .from('configuracoes')
-      .select('chave')
-      .limit(1);
+      // Verifica acessibilidade da tabela principal
+      const { error: probeError } = await client
+        .from('configuracoes')
+        .select('chave')
+        .limit(1);
 
-    if (probeError) {
-      throw new Error(
-        `Falha ao consultar tabelas no Supabase PostgreSQL (${probeError.message}). Certifique-se de que as 5 tabelas (users, configuracoes, leituras, alertas, eventos_sistema) existem no schema public.`
-      );
+      if (probeError) {
+        throw new Error(
+          `Falha ao consultar tabelas no Supabase PostgreSQL (${probeError.message}). Certifique-se de que as 5 tabelas (users, configuracoes, leituras, alertas, eventos_sistema) existem no schema public.`
+        );
+      }
+
+      await seedDefaultConfig(client);
+      await seedAdminUser(client);
+
+      isDbInitialized = true;
+      fallbackMode = false;
+      fallbackReason = null;
+      return client;
+    } catch (err: any) {
+      if (!hasInjectedTestClient) {
+        activateFallbackMode(err?.message || 'Erro de conexão com Supabase');
+        return null;
+      }
+      throw err;
     }
-
-    await seedDefaultConfig(client);
-    await seedAdminUser(client);
-
-    isDbInitialized = true;
-    return client;
   })();
 
   try {
@@ -244,19 +439,7 @@ export async function initDatabase(): Promise<SupabaseClient> {
  */
 async function seedDefaultConfig(client: SupabaseClient): Promise<void> {
   const now = new Date().toISOString();
-  const defaults: ConfiguracaoRow[] = [
-    { chave: 'tarifa_m3', valor: config.defaultTariffM3.toString(), descricao: 'Tarifa de água em R$/m³', updated_at: now },
-    { chave: 'tipo_cobranca', valor: 'm3', descricao: 'Método de cobrança: m3 (R$/m³) ou litro (R$/L)', updated_at: now },
-    { chave: 'tarifa_litro', valor: (config.defaultTariffM3 / 1000).toFixed(5), descricao: 'Custo equivalente por litro em R$', updated_at: now },
-    { chave: 'fator_calibracao', valor: config.defaultCalibrationFactor.toString(), descricao: 'Fator de calibração do sensor (ex: 7.5)', updated_at: now },
-    { chave: 'vazao_maxima_lmin', valor: config.defaultMaxFlowLmin.toString(), descricao: 'Vazão máxima esperada antes de alerta de ruptura', updated_at: now },
-    { chave: 'tempo_fluxo_continuo_min', valor: config.defaultContinuousFlowLimitMin.toString(), descricao: 'Tempo contínuo limite em minutos para alerta de vazamento', updated_at: now },
-    { chave: 'horario_inativo_inicio', valor: '01:00', descricao: 'Início do período noturno de baixo consumo', updated_at: now },
-    { chave: 'horario_inativo_fim', valor: '05:00', descricao: 'Fim do período noturno de baixo consumo', updated_at: now },
-    { chave: 'intervalo_leitura_ms', valor: config.defaultPollingIntervalMs.toString(), descricao: 'Frequência recomendada de polling do frontend', updated_at: now },
-    { chave: 'porta_serial', valor: config.serialPort, descricao: 'Porta serial configurada', updated_at: now },
-    { chave: 'taxa_transmissao', valor: config.serialBaudrate.toString(), descricao: 'Taxa em bps da porta serial', updated_at: now }
-  ];
+  const defaults = buildDefaultConfigRows(now);
 
   const { error } = await client
     .from('configuracoes')
@@ -317,29 +500,42 @@ async function seedAdminUser(client: SupabaseClient): Promise<void> {
 // ==============================================================================
 
 export async function findUserByUsername(username: string): Promise<UserRow | null> {
-  const client = getSupabaseClient();
-  const { data, error } = await client
-    .from('users')
-    .select('id, username, password_hash, salt, role, created_at, last_login')
-    .eq('username', username)
-    .maybeSingle();
+  return withDbFallback(
+    async () => {
+      const client = getSupabaseClient();
+      const { data, error } = await client
+        .from('users')
+        .select('id, username, password_hash, salt, role, created_at, last_login')
+        .eq('username', username)
+        .maybeSingle();
 
-  throwIfSupabaseError('findUserByUsername', error);
-  return (data as UserRow | null) ?? null;
+      throwIfSupabaseError('findUserByUsername', error);
+      return (data as UserRow | null) ?? null;
+    },
+    () => fallbackStore.users.find((u) => u.username === username) ?? null
+  );
 }
 
 export async function findUserByUsernameInsensitive(username: string): Promise<UserRow | null> {
-  const client = getSupabaseClient();
-  const { data, error } = await client
-    .from('users')
-    .select('id, username, password_hash, salt, role, created_at, last_login')
-    .ilike('username', escapeIlike(username))
-    .limit(5);
+  return withDbFallback(
+    async () => {
+      const client = getSupabaseClient();
+      const { data, error } = await client
+        .from('users')
+        .select('id, username, password_hash, salt, role, created_at, last_login')
+        .ilike('username', escapeIlike(username))
+        .limit(5);
 
-  throwIfSupabaseError('findUserByUsernameInsensitive', error);
-  const rows = (data as UserRow[]) || [];
-  const lower = username.toLowerCase();
-  return rows.find((r) => r.username.toLowerCase() === lower) ?? null;
+      throwIfSupabaseError('findUserByUsernameInsensitive', error);
+      const rows = (data as UserRow[]) || [];
+      const lower = username.toLowerCase();
+      return rows.find((r) => r.username.toLowerCase() === lower) ?? null;
+    },
+    () => {
+      const lower = username.toLowerCase();
+      return fallbackStore.users.find((u) => u.username.toLowerCase() === lower) ?? null;
+    }
+  );
 }
 
 export async function createUser(input: {
@@ -350,32 +546,57 @@ export async function createUser(input: {
   created_at: string;
   last_login?: string | null;
 }): Promise<UserRow> {
-  const client = getSupabaseClient();
-  const { data, error } = await client
-    .from('users')
-    .insert({
-      username: input.username,
-      password_hash: input.password_hash,
-      salt: input.salt,
-      role: input.role,
-      created_at: input.created_at,
-      last_login: input.last_login ?? null
-    })
-    .select('id, username, password_hash, salt, role, created_at, last_login')
-    .single();
+  return withDbFallback(
+    async () => {
+      const client = getSupabaseClient();
+      const { data, error } = await client
+        .from('users')
+        .insert({
+          username: input.username,
+          password_hash: input.password_hash,
+          salt: input.salt,
+          role: input.role,
+          created_at: input.created_at,
+          last_login: input.last_login ?? null
+        })
+        .select('id, username, password_hash, salt, role, created_at, last_login')
+        .single();
 
-  throwIfSupabaseError('createUser', error);
-  return data as UserRow;
+      throwIfSupabaseError('createUser', error);
+      return data as UserRow;
+    },
+    () => {
+      const created: UserRow = {
+        id: fallbackStore.autoIds.users++,
+        username: input.username,
+        password_hash: input.password_hash,
+        salt: input.salt,
+        role: input.role,
+        created_at: input.created_at,
+        last_login: input.last_login ?? null
+      };
+      fallbackStore.users.push(created);
+      return created;
+    }
+  );
 }
 
 export async function updateUserLastLogin(id: number, lastLogin: string): Promise<void> {
-  const client = getSupabaseClient();
-  const { error } = await client
-    .from('users')
-    .update({ last_login: lastLogin })
-    .eq('id', id);
+  return withDbFallback(
+    async () => {
+      const client = getSupabaseClient();
+      const { error } = await client
+        .from('users')
+        .update({ last_login: lastLogin })
+        .eq('id', id);
 
-  throwIfSupabaseError('updateUserLastLogin', error);
+      throwIfSupabaseError('updateUserLastLogin', error);
+    },
+    () => {
+      const user = fallbackStore.users.find((u) => u.id === id);
+      if (user) user.last_login = lastLogin;
+    }
+  );
 }
 
 export async function updateUserPassword(
@@ -384,17 +605,29 @@ export async function updateUserPassword(
   salt: string,
   lastLogin: string
 ): Promise<void> {
-  const client = getSupabaseClient();
-  const { error } = await client
-    .from('users')
-    .update({
-      password_hash: passwordHash,
-      salt,
-      last_login: lastLogin
-    })
-    .eq('id', id);
+  return withDbFallback(
+    async () => {
+      const client = getSupabaseClient();
+      const { error } = await client
+        .from('users')
+        .update({
+          password_hash: passwordHash,
+          salt,
+          last_login: lastLogin
+        })
+        .eq('id', id);
 
-  throwIfSupabaseError('updateUserPassword', error);
+      throwIfSupabaseError('updateUserPassword', error);
+    },
+    () => {
+      const user = fallbackStore.users.find((u) => u.id === id);
+      if (user) {
+        user.password_hash = passwordHash;
+        user.salt = salt;
+        user.last_login = lastLogin;
+      }
+    }
+  );
 }
 
 // ==============================================================================
@@ -402,56 +635,89 @@ export async function updateUserPassword(
 // ==============================================================================
 
 export async function getConfigValue(chave: string): Promise<string | null> {
-  const client = getSupabaseClient();
-  const { data, error } = await client
-    .from('configuracoes')
-    .select('valor')
-    .eq('chave', chave)
-    .maybeSingle();
+  return withDbFallback(
+    async () => {
+      const client = getSupabaseClient();
+      const { data, error } = await client
+        .from('configuracoes')
+        .select('valor')
+        .eq('chave', chave)
+        .maybeSingle();
 
-  throwIfSupabaseError('getConfigValue', error);
-  return data ? String((data as { valor: string }).valor) : null;
+      throwIfSupabaseError('getConfigValue', error);
+      return data ? String((data as { valor: string }).valor) : null;
+    },
+    () => {
+      const row = fallbackStore.configuracoes.find((c) => c.chave === chave);
+      return row ? String(row.valor) : null;
+    }
+  );
 }
 
 export async function getAllConfigs(): Promise<ConfiguracaoRow[]> {
-  const client = getSupabaseClient();
-  const { data, error } = await client
-    .from('configuracoes')
-    .select('chave, valor, descricao, updated_at')
-    .order('chave', { ascending: true });
+  return withDbFallback(
+    async () => {
+      const client = getSupabaseClient();
+      const { data, error } = await client
+        .from('configuracoes')
+        .select('chave, valor, descricao, updated_at')
+        .order('chave', { ascending: true });
 
-  throwIfSupabaseError('getAllConfigs', error);
-  return (data as ConfiguracaoRow[]) || [];
+      throwIfSupabaseError('getAllConfigs', error);
+      return (data as ConfiguracaoRow[]) || [];
+    },
+    () => [...fallbackStore.configuracoes].sort((a, b) => a.chave.localeCompare(b.chave))
+  );
 }
 
 export async function updateConfigValues(
   updates: Record<string, string>,
   updatedAt: string = new Date().toISOString()
 ): Promise<void> {
-  const client = getSupabaseClient();
+  return withDbFallback(
+    async () => {
+      const client = getSupabaseClient();
 
-  for (const [chave, valor] of Object.entries(updates)) {
-    const { data: updatedRows, error: updateError } = await client
-      .from('configuracoes')
-      .update({ valor, updated_at: updatedAt })
-      .eq('chave', chave)
-      .select('chave');
+      for (const [chave, valor] of Object.entries(updates)) {
+        const { data: updatedRows, error: updateError } = await client
+          .from('configuracoes')
+          .update({ valor, updated_at: updatedAt })
+          .eq('chave', chave)
+          .select('chave');
 
-    throwIfSupabaseError('updateConfigValues.update', updateError);
+        throwIfSupabaseError('updateConfigValues.update', updateError);
 
-    if (!updatedRows || updatedRows.length === 0) {
-      const { error: insertError } = await client
-        .from('configuracoes')
-        .insert({
-          chave,
-          valor,
-          descricao: null,
-          updated_at: updatedAt
-        });
+        if (!updatedRows || updatedRows.length === 0) {
+          const { error: insertError } = await client
+            .from('configuracoes')
+            .insert({
+              chave,
+              valor,
+              descricao: null,
+              updated_at: updatedAt
+            });
 
-      throwIfSupabaseError('updateConfigValues.insert', insertError);
+          throwIfSupabaseError('updateConfigValues.insert', insertError);
+        }
+      }
+    },
+    () => {
+      for (const [chave, valor] of Object.entries(updates)) {
+        const existing = fallbackStore.configuracoes.find((c) => c.chave === chave);
+        if (existing) {
+          existing.valor = valor;
+          existing.updated_at = updatedAt;
+        } else {
+          fallbackStore.configuracoes.push({
+            chave,
+            valor,
+            descricao: null,
+            updated_at: updatedAt
+          });
+        }
+      }
     }
-  }
+  );
 }
 
 // ==============================================================================
@@ -459,59 +725,89 @@ export async function updateConfigValues(
 // ==============================================================================
 
 export async function getLastLeitura(): Promise<LeituraRow | null> {
-  const client = getSupabaseClient();
-  const { data, error } = await client
-    .from('leituras')
-    .select('id, timestamp, vazao_lmin, litros_incrementais, litros_acumulados, custo_incremental, custo_acumulado, status, origem')
-    .order('id', { ascending: false })
-    .limit(1)
-    .maybeSingle();
+  return withDbFallback(
+    async () => {
+      const client = getSupabaseClient();
+      const { data, error } = await client
+        .from('leituras')
+        .select('id, timestamp, vazao_lmin, litros_incrementais, litros_acumulados, custo_incremental, custo_acumulado, status, origem')
+        .order('id', { ascending: false })
+        .limit(1)
+        .maybeSingle();
 
-  throwIfSupabaseError('getLastLeitura', error);
-  return (data as LeituraRow | null) ?? null;
+      throwIfSupabaseError('getLastLeitura', error);
+      return (data as LeituraRow | null) ?? null;
+    },
+    () => {
+      if (fallbackStore.leituras.length === 0) return null;
+      return fallbackStore.leituras[fallbackStore.leituras.length - 1];
+    }
+  );
 }
 
 export async function insertLeitura(leitura: Omit<LeituraRow, 'id'>): Promise<void> {
-  const client = getSupabaseClient();
-  const { error } = await client
-    .from('leituras')
-    .insert(leitura);
+  return withDbFallback(
+    async () => {
+      const client = getSupabaseClient();
+      const { error } = await client
+        .from('leituras')
+        .insert(leitura);
 
-  throwIfSupabaseError('insertLeitura', error);
+      throwIfSupabaseError('insertLeitura', error);
+    },
+    () => {
+      fallbackStore.leituras.push({
+        id: fallbackStore.autoIds.leituras++,
+        ...leitura
+      });
+      if (fallbackStore.leituras.length > 5000) {
+        fallbackStore.leituras.splice(0, fallbackStore.leituras.length - 5000);
+      }
+    }
+  );
 }
 
 export async function getTodayLitersSum(todayIsoPrefix: string): Promise<number> {
-  const client = getSupabaseClient();
   const startIso = `${todayIsoPrefix}T00:00:00.000Z`;
   const startMs = Date.parse(startIso);
   const endIso = Number.isNaN(startMs)
     ? `${todayIsoPrefix}T23:59:59.999Z`
     : new Date(startMs + 24 * 60 * 60 * 1000).toISOString();
 
-  let total = 0;
-  let offset = 0;
-  const batchSize = 1000;
+  return withDbFallback(
+    async () => {
+      const client = getSupabaseClient();
+      let total = 0;
+      let offset = 0;
+      const batchSize = 1000;
 
-  while (true) {
-    const { data, error } = await client
-      .from('leituras')
-      .select('litros_incrementais')
-      .gte('timestamp', startIso)
-      .lt('timestamp', endIso)
-      .order('id', { ascending: true })
-      .range(offset, offset + batchSize - 1);
+      while (true) {
+        const { data, error } = await client
+          .from('leituras')
+          .select('litros_incrementais')
+          .gte('timestamp', startIso)
+          .lt('timestamp', endIso)
+          .order('id', { ascending: true })
+          .range(offset, offset + batchSize - 1);
 
-    throwIfSupabaseError('getTodayLitersSum', error);
-    const rows = (data as Array<{ litros_incrementais: number }>) || [];
-    for (const row of rows) {
-      total += Number(row.litros_incrementais) || 0;
+        throwIfSupabaseError('getTodayLitersSum', error);
+        const rows = (data as Array<{ litros_incrementais: number }>) || [];
+        for (const row of rows) {
+          total += Number(row.litros_incrementais) || 0;
+        }
+
+        if (rows.length < batchSize) break;
+        offset += batchSize;
+      }
+
+      return total;
+    },
+    () => {
+      return fallbackStore.leituras
+        .filter((r) => r.timestamp >= startIso && r.timestamp < endIso)
+        .reduce((acc, r) => acc + (Number(r.litros_incrementais) || 0), 0);
     }
-
-    if (rows.length < batchSize) break;
-    offset += batchSize;
-  }
-
-  return total;
+  );
 }
 
 export async function getLeiturasPaginated(params: {
@@ -519,37 +815,58 @@ export async function getLeiturasPaginated(params: {
   limit: number;
   periodo: string;
 }): Promise<{ itens: LeituraRow[]; totalRegistros: number }> {
-  const client = getSupabaseClient();
   const { page, limit, periodo } = params;
   const offset = (page - 1) * limit;
 
-  let query = client
-    .from('leituras')
-    .select(
-      'id, timestamp, vazao_lmin, litros_incrementais, litros_acumulados, custo_incremental, custo_acumulado, status, origem',
-      { count: 'exact' }
-    );
+  return withDbFallback(
+    async () => {
+      const client = getSupabaseClient();
+      let query = client
+        .from('leituras')
+        .select(
+          'id, timestamp, vazao_lmin, litros_incrementais, litros_acumulados, custo_incremental, custo_acumulado, status, origem',
+          { count: 'exact' }
+        );
 
-  if (periodo === 'hoje') {
-    const today = new Date().toISOString().slice(0, 10);
-    const startIso = `${today}T00:00:00.000Z`;
-    const endIso = new Date(Date.parse(startIso) + 24 * 60 * 60 * 1000).toISOString();
-    query = query.gte('timestamp', startIso).lt('timestamp', endIso);
-  } else if (periodo === '7dias') {
-    const sevenDaysAgoIso = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
-    query = query.gte('timestamp', sevenDaysAgoIso);
-  }
+      if (periodo === 'hoje') {
+        const today = new Date().toISOString().slice(0, 10);
+        const startIso = `${today}T00:00:00.000Z`;
+        const endIso = new Date(Date.parse(startIso) + 24 * 60 * 60 * 1000).toISOString();
+        query = query.gte('timestamp', startIso).lt('timestamp', endIso);
+      } else if (periodo === '7dias') {
+        const sevenDaysAgoIso = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+        query = query.gte('timestamp', sevenDaysAgoIso);
+      }
 
-  const { data, count, error } = await query
-    .order('id', { ascending: false })
-    .range(offset, offset + limit - 1);
+      const { data, count, error } = await query
+        .order('id', { ascending: false })
+        .range(offset, offset + limit - 1);
 
-  throwIfSupabaseError('getLeiturasPaginated', error);
+      throwIfSupabaseError('getLeiturasPaginated', error);
 
-  return {
-    itens: (data as LeituraRow[]) || [],
-    totalRegistros: count ?? 0
-  };
+      return {
+        itens: (data as LeituraRow[]) || [],
+        totalRegistros: count ?? 0
+      };
+    },
+    () => {
+      let filtered = [...fallbackStore.leituras];
+      if (periodo === 'hoje') {
+        const today = new Date().toISOString().slice(0, 10);
+        const startIso = `${today}T00:00:00.000Z`;
+        const endIso = new Date(Date.parse(startIso) + 24 * 60 * 60 * 1000).toISOString();
+        filtered = filtered.filter((r) => r.timestamp >= startIso && r.timestamp < endIso);
+      } else if (periodo === '7dias') {
+        const sevenDaysAgoIso = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+        filtered = filtered.filter((r) => r.timestamp >= sevenDaysAgoIso);
+      }
+      filtered.sort((a, b) => b.id - a.id);
+      return {
+        itens: filtered.slice(offset, offset + limit),
+        totalRegistros: filtered.length
+      };
+    }
+  );
 }
 
 // ==============================================================================
@@ -557,76 +874,124 @@ export async function getLeiturasPaginated(params: {
 // ==============================================================================
 
 export async function getActiveAlertsCount(): Promise<number> {
-  const client = getSupabaseClient();
-  const { count, error } = await client
-    .from('alertas')
-    .select('id', { count: 'exact', head: true })
-    .eq('status', 'ativo');
+  return withDbFallback(
+    async () => {
+      const client = getSupabaseClient();
+      const { count, error } = await client
+        .from('alertas')
+        .select('id', { count: 'exact', head: true })
+        .eq('status', 'ativo');
 
-  throwIfSupabaseError('getActiveAlertsCount', error);
-  return count ?? 0;
+      throwIfSupabaseError('getActiveAlertsCount', error);
+      return count ?? 0;
+    },
+    () => fallbackStore.alertas.filter((a) => a.status === 'ativo').length
+  );
 }
 
 export async function getActiveAlerts(): Promise<AlertaRow[]> {
-  const client = getSupabaseClient();
-  const { data, error } = await client
-    .from('alertas')
-    .select('id, timestamp, tipo, severidade, descricao, status, valor_detectado, resolvido_em')
-    .eq('status', 'ativo')
-    .order('id', { ascending: false });
+  return withDbFallback(
+    async () => {
+      const client = getSupabaseClient();
+      const { data, error } = await client
+        .from('alertas')
+        .select('id, timestamp, tipo, severidade, descricao, status, valor_detectado, resolvido_em')
+        .eq('status', 'ativo')
+        .order('id', { ascending: false });
 
-  throwIfSupabaseError('getActiveAlerts', error);
-  return (data as AlertaRow[]) || [];
+      throwIfSupabaseError('getActiveAlerts', error);
+      return (data as AlertaRow[]) || [];
+    },
+    () =>
+      fallbackStore.alertas
+        .filter((a) => a.status === 'ativo')
+        .sort((a, b) => b.id - a.id)
+  );
 }
 
 export async function getAlertHistory(limit: number = 50): Promise<AlertaRow[]> {
-  const client = getSupabaseClient();
-  const { data, error } = await client
-    .from('alertas')
-    .select('id, timestamp, tipo, severidade, descricao, status, valor_detectado, resolvido_em')
-    .neq('status', 'ativo')
-    .order('id', { ascending: false })
-    .limit(limit);
+  return withDbFallback(
+    async () => {
+      const client = getSupabaseClient();
+      const { data, error } = await client
+        .from('alertas')
+        .select('id, timestamp, tipo, severidade, descricao, status, valor_detectado, resolvido_em')
+        .neq('status', 'ativo')
+        .order('id', { ascending: false })
+        .limit(limit);
 
-  throwIfSupabaseError('getAlertHistory', error);
-  return (data as AlertaRow[]) || [];
+      throwIfSupabaseError('getAlertHistory', error);
+      return (data as AlertaRow[]) || [];
+    },
+    () =>
+      fallbackStore.alertas
+        .filter((a) => a.status !== 'ativo')
+        .sort((a, b) => b.id - a.id)
+        .slice(0, limit)
+  );
 }
 
 export async function findRecentActiveAlert(
   tipo: string,
   sinceIso: string
 ): Promise<{ id: number } | null> {
-  const client = getSupabaseClient();
-  const { data, error } = await client
-    .from('alertas')
-    .select('id')
-    .eq('tipo', tipo)
-    .eq('status', 'ativo')
-    .gte('timestamp', sinceIso)
-    .order('id', { ascending: false })
-    .limit(1)
-    .maybeSingle();
+  return withDbFallback(
+    async () => {
+      const client = getSupabaseClient();
+      const { data, error } = await client
+        .from('alertas')
+        .select('id')
+        .eq('tipo', tipo)
+        .eq('status', 'ativo')
+        .gte('timestamp', sinceIso)
+        .order('id', { ascending: false })
+        .limit(1)
+        .maybeSingle();
 
-  throwIfSupabaseError('findRecentActiveAlert', error);
-  return (data as { id: number } | null) ?? null;
+      throwIfSupabaseError('findRecentActiveAlert', error);
+      return (data as { id: number } | null) ?? null;
+    },
+    () => {
+      const match = [...fallbackStore.alertas]
+        .sort((a, b) => b.id - a.id)
+        .find((a) => a.tipo === tipo && a.status === 'ativo' && a.timestamp >= sinceIso);
+      return match ? { id: match.id } : null;
+    }
+  );
 }
 
 export async function insertAlert(
   alerta: Omit<AlertaRow, 'id' | 'resolvido_em'>
 ): Promise<void> {
-  const client = getSupabaseClient();
-  const { error } = await client
-    .from('alertas')
-    .insert({
-      timestamp: alerta.timestamp,
-      tipo: alerta.tipo,
-      severidade: alerta.severidade,
-      descricao: alerta.descricao,
-      status: alerta.status,
-      valor_detectado: alerta.valor_detectado
-    });
+  return withDbFallback(
+    async () => {
+      const client = getSupabaseClient();
+      const { error } = await client
+        .from('alertas')
+        .insert({
+          timestamp: alerta.timestamp,
+          tipo: alerta.tipo,
+          severidade: alerta.severidade,
+          descricao: alerta.descricao,
+          status: alerta.status,
+          valor_detectado: alerta.valor_detectado
+        });
 
-  throwIfSupabaseError('insertAlert', error);
+      throwIfSupabaseError('insertAlert', error);
+    },
+    () => {
+      fallbackStore.alertas.push({
+        id: fallbackStore.autoIds.alertas++,
+        timestamp: alerta.timestamp,
+        tipo: alerta.tipo,
+        severidade: alerta.severidade,
+        descricao: alerta.descricao,
+        status: alerta.status,
+        valor_detectado: alerta.valor_detectado,
+        resolvido_em: null
+      });
+    }
+  );
 }
 
 export async function updateAlertStatus(
@@ -634,43 +999,80 @@ export async function updateAlertStatus(
   status: string,
   resolvidoEm: string | null
 ): Promise<void> {
-  const client = getSupabaseClient();
-  const { error } = await client
-    .from('alertas')
-    .update({ status, resolvido_em: resolvidoEm })
-    .eq('id', id);
+  return withDbFallback(
+    async () => {
+      const client = getSupabaseClient();
+      const { error } = await client
+        .from('alertas')
+        .update({ status, resolvido_em: resolvidoEm })
+        .eq('id', id);
 
-  throwIfSupabaseError('updateAlertStatus', error);
+      throwIfSupabaseError('updateAlertStatus', error);
+    },
+    () => {
+      const item = fallbackStore.alertas.find((a) => a.id === id);
+      if (item) {
+        item.status = status;
+        item.resolvido_em = resolvidoEm;
+      }
+    }
+  );
 }
 
 export async function resolveAllActiveAlerts(resolvidoEm: string): Promise<void> {
-  const client = getSupabaseClient();
-  const { error } = await client
-    .from('alertas')
-    .update({ status: 'resolvido', resolvido_em: resolvidoEm })
-    .eq('status', 'ativo');
+  return withDbFallback(
+    async () => {
+      const client = getSupabaseClient();
+      const { error } = await client
+        .from('alertas')
+        .update({ status: 'resolvido', resolvido_em: resolvidoEm })
+        .eq('status', 'ativo');
 
-  throwIfSupabaseError('resolveAllActiveAlerts', error);
+      throwIfSupabaseError('resolveAllActiveAlerts', error);
+    },
+    () => {
+      for (const a of fallbackStore.alertas) {
+        if (a.status === 'ativo') {
+          a.status = 'resolvido';
+          a.resolvido_em = resolvidoEm;
+        }
+      }
+    }
+  );
 }
 
 export async function deleteAllAlerts(): Promise<void> {
-  const client = getSupabaseClient();
-  const { error } = await client
-    .from('alertas')
-    .delete()
-    .gte('id', 0);
+  return withDbFallback(
+    async () => {
+      const client = getSupabaseClient();
+      const { error } = await client
+        .from('alertas')
+        .delete()
+        .gte('id', 0);
 
-  throwIfSupabaseError('deleteAllAlerts', error);
+      throwIfSupabaseError('deleteAllAlerts', error);
+    },
+    () => {
+      fallbackStore.alertas = [];
+    }
+  );
 }
 
 export async function deleteAlertsByValue(valorDetectado: number): Promise<void> {
-  const client = getSupabaseClient();
-  const { error } = await client
-    .from('alertas')
-    .delete()
-    .eq('valor_detectado', valorDetectado);
+  return withDbFallback(
+    async () => {
+      const client = getSupabaseClient();
+      const { error } = await client
+        .from('alertas')
+        .delete()
+        .eq('valor_detectado', valorDetectado);
 
-  throwIfSupabaseError('deleteAlertsByValue', error);
+      throwIfSupabaseError('deleteAlertsByValue', error);
+    },
+    () => {
+      fallbackStore.alertas = fallbackStore.alertas.filter((a) => a.valor_detectado !== valorDetectado);
+    }
+  );
 }
 
 // ==============================================================================
@@ -678,59 +1080,103 @@ export async function deleteAlertsByValue(valorDetectado: number): Promise<void>
 // ==============================================================================
 
 export async function insertSystemEvent(evento: Omit<EventoSistemaRow, 'id'>): Promise<void> {
-  const client = getSupabaseClient();
-  const { error } = await client
-    .from('eventos_sistema')
-    .insert(evento);
+  return withDbFallback(
+    async () => {
+      const client = getSupabaseClient();
+      const { error } = await client
+        .from('eventos_sistema')
+        .insert(evento);
 
-  throwIfSupabaseError('insertSystemEvent', error);
+      throwIfSupabaseError('insertSystemEvent', error);
+    },
+    () => {
+      fallbackStore.eventos_sistema.push({
+        id: fallbackStore.autoIds.eventos_sistema++,
+        ...evento
+      });
+      if (fallbackStore.eventos_sistema.length > 1000) {
+        fallbackStore.eventos_sistema.splice(0, fallbackStore.eventos_sistema.length - 1000);
+      }
+    }
+  );
 }
 
 // ==============================================================================
-// EXPORTAÇÃO / SNAPSHOT DOS DADOS NO SUPABASE (SEM DISCO LOCAL OU /tmp)
+// EXPORTAÇÃO / SNAPSHOT DOS DADOS (SUPABASE OU FALLBACK OFFLINE)
 // ==============================================================================
 
 export async function createBackup(): Promise<BackupSnapshot> {
-  const client = getSupabaseClient();
   const nowIso = new Date().toISOString();
   const timestampSlug = nowIso.replace(/[:.]/g, '-');
 
-  const [usersRes, configsRes, leiturasRes, alertasRes, eventosRes] = await Promise.all([
-    client.from('users').select('id, username, role, created_at, last_login').order('id', { ascending: true }),
-    client.from('configuracoes').select('chave, valor, descricao, updated_at').order('chave', { ascending: true }),
-    client.from('leituras').select('id, timestamp, vazao_lmin, litros_incrementais, litros_acumulados, custo_incremental, custo_acumulado, status, origem').order('id', { ascending: false }).limit(5000),
-    client.from('alertas').select('id, timestamp, tipo, severidade, descricao, status, valor_detectado, resolvido_em').order('id', { ascending: false }).limit(1000),
-    client.from('eventos_sistema').select('id, timestamp, tipo, mensagem, detalhe').order('id', { ascending: false }).limit(1000)
-  ]);
+  return withDbFallback(
+    async () => {
+      const client = getSupabaseClient();
 
-  throwIfSupabaseError('createBackup.users', usersRes.error);
-  throwIfSupabaseError('createBackup.configuracoes', configsRes.error);
-  throwIfSupabaseError('createBackup.leituras', leiturasRes.error);
-  throwIfSupabaseError('createBackup.alertas', alertasRes.error);
-  throwIfSupabaseError('createBackup.eventos_sistema', eventosRes.error);
+      const [usersRes, configsRes, leiturasRes, alertasRes, eventosRes] = await Promise.all([
+        client.from('users').select('id, username, role, created_at, last_login').order('id', { ascending: true }),
+        client.from('configuracoes').select('chave, valor, descricao, updated_at').order('chave', { ascending: true }),
+        client.from('leituras').select('id, timestamp, vazao_lmin, litros_incrementais, litros_acumulados, custo_incremental, custo_acumulado, status, origem').order('id', { ascending: false }).limit(5000),
+        client.from('alertas').select('id, timestamp, tipo, severidade, descricao, status, valor_detectado, resolvido_em').order('id', { ascending: false }).limit(1000),
+        client.from('eventos_sistema').select('id, timestamp, tipo, mensagem, detalhe').order('id', { ascending: false }).limit(1000)
+      ]);
 
-  const users = (usersRes.data as Array<Omit<UserRow, 'password_hash' | 'salt'>>) || [];
-  const configuracoes = (configsRes.data as ConfiguracaoRow[]) || [];
-  const leituras = (leiturasRes.data as LeituraRow[]) || [];
-  const alertas = (alertasRes.data as AlertaRow[]) || [];
-  const eventos_sistema = (eventosRes.data as EventoSistemaRow[]) || [];
+      throwIfSupabaseError('createBackup.users', usersRes.error);
+      throwIfSupabaseError('createBackup.configuracoes', configsRes.error);
+      throwIfSupabaseError('createBackup.leituras', leiturasRes.error);
+      throwIfSupabaseError('createBackup.alertas', alertasRes.error);
+      throwIfSupabaseError('createBackup.eventos_sistema', eventosRes.error);
 
-  return {
-    nomeArquivo: `sgh_supabase_backup_${timestampSlug}.json`,
-    timestamp: nowIso,
-    contagens: {
-      users: users.length,
-      configuracoes: configuracoes.length,
-      leituras: leituras.length,
-      alertas: alertas.length,
-      eventos_sistema: eventos_sistema.length
+      const users = (usersRes.data as Array<Omit<UserRow, 'password_hash' | 'salt'>>) || [];
+      const configuracoes = (configsRes.data as ConfiguracaoRow[]) || [];
+      const leituras = (leiturasRes.data as LeituraRow[]) || [];
+      const alertas = (alertasRes.data as AlertaRow[]) || [];
+      const eventos_sistema = (eventosRes.data as EventoSistemaRow[]) || [];
+
+      return {
+        nomeArquivo: `sgh_supabase_backup_${timestampSlug}.json`,
+        timestamp: nowIso,
+        contagens: {
+          users: users.length,
+          configuracoes: configuracoes.length,
+          leituras: leituras.length,
+          alertas: alertas.length,
+          eventos_sistema: eventos_sistema.length
+        },
+        dados: {
+          users,
+          configuracoes,
+          leituras,
+          alertas,
+          eventos_sistema
+        }
+      };
     },
-    dados: {
-      users,
-      configuracoes,
-      leituras,
-      alertas,
-      eventos_sistema
+    () => {
+      const users = fallbackStore.users.map(({ password_hash: _ph, salt: _s, ...safe }) => safe);
+      const configuracoes = [...fallbackStore.configuracoes].sort((a, b) => a.chave.localeCompare(b.chave));
+      const leituras = [...fallbackStore.leituras].sort((a, b) => b.id - a.id).slice(0, 5000);
+      const alertas = [...fallbackStore.alertas].sort((a, b) => b.id - a.id).slice(0, 1000);
+      const eventos_sistema = [...fallbackStore.eventos_sistema].sort((a, b) => b.id - a.id).slice(0, 1000);
+
+      return {
+        nomeArquivo: `sgh_fallback_backup_${timestampSlug}.json`,
+        timestamp: nowIso,
+        contagens: {
+          users: users.length,
+          configuracoes: configuracoes.length,
+          leituras: leituras.length,
+          alertas: alertas.length,
+          eventos_sistema: eventos_sistema.length
+        },
+        dados: {
+          users,
+          configuracoes,
+          leituras,
+          alertas,
+          eventos_sistema
+        }
+      };
     }
-  };
+  );
 }
