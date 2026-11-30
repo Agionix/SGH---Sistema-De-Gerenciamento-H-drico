@@ -252,6 +252,89 @@ ALTER TABLE public.eventos_sistema ADD COLUMN IF NOT EXISTS dispositivo_id BIGIN
 CREATE INDEX IF NOT EXISTS idx_eventos_timestamp ON public.eventos_sistema(timestamp DESC);
 
 -- ------------------------------------------------------------------------------
+-- 6B. MIGRAÇÃO SEGURA DE COLUNAS LEGADAS E REMOÇÃO DE NOT NULL INCOMPATÍVEIS
+--     Evita erros como: null value in column "evento" violates not-null constraint
+-- ------------------------------------------------------------------------------
+DO $$
+DECLARE
+  v_col RECORD;
+  v_keep_not_null TEXT[];
+BEGIN
+  -- 1) Preserva dados de colunas legadas em public.eventos_sistema (ex: "evento", "detalhes")
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'eventos_sistema' AND column_name = 'evento'
+  ) THEN
+    EXECUTE '
+      UPDATE public.eventos_sistema
+      SET
+        mensagem = COALESCE(NULLIF(mensagem, ''''), evento::text, ''EVENTO_SISTEMA''),
+        tipo = COALESCE(NULLIF(tipo, ''''), ''SISTEMA'')
+      WHERE mensagem IS NULL OR mensagem = '''' OR tipo IS NULL OR tipo = ''''
+    ';
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'eventos_sistema' AND column_name = 'detalhes'
+  ) THEN
+    EXECUTE '
+      UPDATE public.eventos_sistema
+      SET detalhe = COALESCE(detalhe, detalhes::text)
+      WHERE detalhe IS NULL
+    ';
+  END IF;
+
+  -- 2) Preserva dados de colunas legadas em public.alertas (ex: "mensagem")
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'alertas' AND column_name = 'mensagem'
+  ) THEN
+    EXECUTE '
+      UPDATE public.alertas
+      SET descricao = COALESCE(NULLIF(descricao, ''''), mensagem::text, ''Alerta hidráulico'')
+      WHERE descricao IS NULL OR descricao = ''''
+    ';
+  END IF;
+
+  -- 3) Preserva dados de colunas legadas em public.users (ex: "senha_hash")
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'senha_hash'
+  ) THEN
+    EXECUTE '
+      UPDATE public.users
+      SET password_hash = COALESCE(password_hash, senha_hash::text)
+      WHERE password_hash IS NULL
+    ';
+  END IF;
+
+  -- 4) Remove NOT NULL de quaisquer colunas legadas/extras não utilizadas pelos INSERTs atuais
+  FOR v_col IN
+    SELECT table_name, column_name
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name IN ('users', 'configuracoes', 'dispositivos', 'leituras', 'alertas', 'eventos_sistema')
+      AND is_nullable = 'NO'
+      AND column_name <> 'id'
+  LOOP
+    v_keep_not_null := CASE v_col.table_name
+      WHEN 'users' THEN ARRAY['username', 'password_hash', 'salt', 'role', 'created_at']
+      WHEN 'configuracoes' THEN ARRAY['chave', 'valor', 'updated_at']
+      WHEN 'dispositivos' THEN ARRAY['device_id', 'nome', 'modelo', 'status_conexao', 'ultimo_total_reportado', 'created_at', 'updated_at']
+      WHEN 'leituras' THEN ARRAY['timestamp', 'vazao_lmin', 'litros_incrementais', 'litros_acumulados', 'custo_incremental', 'custo_acumulado', 'status', 'origem', 'created_at']
+      WHEN 'alertas' THEN ARRAY['timestamp', 'tipo', 'severidade', 'descricao', 'status']
+      WHEN 'eventos_sistema' THEN ARRAY['timestamp', 'tipo', 'mensagem']
+      ELSE ARRAY[]::TEXT[]
+    END;
+
+    IF NOT (v_col.column_name = ANY(v_keep_not_null)) THEN
+      EXECUTE format('ALTER TABLE public.%I ALTER COLUMN %I DROP NOT NULL', v_col.table_name, v_col.column_name);
+    END IF;
+  END LOOP;
+END $$;
+
+-- ------------------------------------------------------------------------------
 -- 7. ROW LEVEL SECURITY (RLS) E PERMISSÕES DE ACESSO
 -- ------------------------------------------------------------------------------
 ALTER TABLE public.users ENABLE ROW LEVEL SECURITY;
